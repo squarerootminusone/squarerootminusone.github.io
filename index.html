@@ -14,48 +14,37 @@
 <meta property="og:description" content="After AWS, microagi and Palantir, now at EPFL's VILAB. Research on modeling dynamics of non-smooth/chaotic systems for physics and robotics. More generally interested in complexity science.">
 <link rel="icon" href="favicon.png" type="image/png" sizes="64x64">
 <style>
+  html, body { margin: 0; background: #fff; }
   body {
     font-family: "Times New Roman", Times, serif;
     font-size: 18px;
     line-height: 1.5;
     color: #000;
-    background: #fff;
-    max-width: 662px;
-    margin: 8em auto 5em;
-    padding: 0 1.5em;
   }
-  h1 {
-    font-size: 18px;
-    font-weight: bold;
-    margin: 0 0 1.5em 0;
+  body.space, body.lock { overflow: hidden; }
+  #sky { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; z-index: 0; display: block; }
+  #page {
+    position: relative; z-index: 1;
+    max-width: 662px; margin: 8em auto 5em; padding: 0 1.5em;
   }
-  p {
-    margin: 0 0 1.5em 0;
+  body.space #page { visibility: hidden; }
+  h1 { font-size: 18px; font-weight: bold; margin: 0 0 1.5em 0; }
+  p { margin: 0 0 1.5em 0; }
+  a { color: #0000EE; text-decoration: underline; }
+  #tag {
+    position: fixed; z-index: 4; pointer-events: none; display: none;
+    background: #fff; border: 2px solid #000; padding: 1px 8px 2px;
+    font: 16px/1.4 "Times New Roman", Times, serif; white-space: nowrap;
+    box-shadow: 3px 3px 0 #000;
   }
-  a {
-    color: #0000EE;
-    text-decoration: underline;
-  }
-  .peek {
-    cursor: default;
-  }
-  #peek {
-    position: fixed;
-    left: 0;
-    top: 0;
-    display: none;
-    z-index: 10;
-    pointer-events: none;
-  }
-  #peek img {
-    display: none;
-    max-width: calc(100vw - 24px);
-    height: auto;
-  }
+  body.hot, body.hot #sky { cursor: pointer; }
 </style>
 </head>
 <body>
 
+<canvas id="sky" aria-hidden="true"></canvas>
+
+<div id="page">
 <h1>Paul Misterka</h1>
 
 <p>Great to meet you!</p>
@@ -65,65 +54,728 @@
 <p>In spare time I work on market prediction engines.</p>
 
 <p>If you wanna chat, shoot me a message on <a href="https://x.com/sqrt_minus_one">X</a> or <a href="https://www.linkedin.com/in/paulmis/">LinkedIn</a>.</p>
-
-<div id="peek" aria-hidden="true">
-  <img data-peek="world-models" src="hover/world-models.webp" width="344" height="172" alt="">
-  <img data-peek="morphology" src="hover/morphology.webp" width="300" height="300" alt="">
-  <img data-peek="marl" src="hover/marl.webp" width="440" height="297" alt="">
 </div>
 
+<div id="tag"></div>
+
 <script>
+// The page is a three-body system: two far planets fall in under real (softened) Newtonian gravity,
+// the camera pulls back, and the text turns out to be the third planet. Scroll to zoom.
 (function () {
-  var box = document.getElementById('peek');
-  var imgs = {};
-  box.querySelectorAll('img').forEach(function (img) { imgs[img.dataset.peek] = img; });
-  var current = null;
-  var lastPointer = 'mouse';
+'use strict';
+const canvas = document.getElementById('sky');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, premultipliedAlpha: false });
+if (!gl) { canvas.remove(); return; } // no WebGL2: just the text page
 
-  function place(x, y) {
-    var w = box.offsetWidth, h = box.offsetHeight, m = 12;
-    var left = Math.max(m, Math.min(x + 16, window.innerWidth - w - m));
-    var top = y + 20;
-    if (top + h + m > window.innerHeight) top = y - h - 16;
-    box.style.left = left + 'px';
-    box.style.top = Math.max(m, top) + 'px';
-  }
-  function show(key, x, y) {
-    if (current) imgs[current].style.display = 'none';
-    current = key;
-    imgs[key].style.display = 'block';
-    box.style.display = 'block';
-    place(x, y);
-  }
-  function hide() {
-    if (!current) return;
-    imgs[current].style.display = 'none';
-    box.style.display = 'none';
-    current = null;
-  }
+// ---------- tunables ----------
+const P = {
+  hatchPx: 4.5, linePx: 2, wheelSpeed: 0.0015,
+  fov: 50, hfovMin: 44, rLook: 0.0047, dotX: 0.12, dotY: 0.53,
+  crossAt: 16, zoomInLen: 1.6, zoomLen: 4.5, sysRate: 0.11, sysFrac: 0.085,
+  sysFov: 30, sysTilt: 42, sysSway: 14, sysRoll: -22, depthGain: 1.8, camLag: 0.9,
+  slowFrom: 0.025, slowMin: 0.2, zoomAt: 0.05, capFrac: 0.16, textFade: 0.78,
+  trailDots: 150, trailStep: 0.012,
+};
+// starting states from an offline search: [zc, ub, vb, uc, vc, vbx, vby, vbz, vcx, vcy, vcz]
+const STARTS = [
+  [1.7603, 0.0478, 0.0145, 0.0443, 0.0341, 0.0356, 0.017, 0.0629, 0.1429, 0.0275, -0.0944],
+  [1.6377, 0.0532, -0.0204, 0.0294, -0.0697, 0.1369, 0.1448, 0.0154, 0.2368, 0.12, -0.0496],
+  [1.6488, -0.0248, 0.0534, -0.072, 0.0694, 0.0001, -0.0535, 0.0484, 0.1963, -0.0523, -0.0578],
+  [1.7498, 0.0576, 0.0217, 0.0203, -0.0069, -0.2193, 0.0436, -0.0546, -0.0352, 0.2203, -0.0541],
+];
+// A (the text planet) zooms back in to the text; B and C are links
+const LINKS = [
+  { label: 'Read', zoom: true },
+  { label: 'Google Scholar ↗', url: 'https://scholar.google.com/citations?user=dSnbqvMAAAAJ&hl=en' },
+  { label: 'LinkedIn ↗', url: 'https://www.linkedin.com/in/paulmis' },
+];
+const EPS = 0.015, A = 0, B = 1, C = 2, D2R = Math.PI / 180;
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
+const ease = (u) => u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 
-  document.addEventListener('pointerdown', function (e) { lastPointer = e.pointerType; }, true);
-  document.querySelectorAll('.peek').forEach(function (el) {
-    var key = el.dataset.peek;
-    el.addEventListener('pointerenter', function (e) {
-      if (e.pointerType === 'mouse') show(key, e.clientX, e.clientY);
-    });
-    el.addEventListener('pointermove', function (e) {
-      if (e.pointerType === 'mouse' && current === key) place(e.clientX, e.clientY);
-    });
-    el.addEventListener('pointerleave', function (e) {
-      if (e.pointerType === 'mouse') hide();
-    });
-    el.addEventListener('click', function (e) {
-      if (lastPointer === 'mouse') return;
-      e.stopPropagation();
-      if (current === key) { hide(); return; }
-      show(key, 0, 0);
-      place(e.clientX - box.offsetWidth / 2 - 16, e.clientY);
-    });
+// ---------- tiny vector / quaternion ----------
+class V {
+  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+  copy(v) { return this.set(v.x, v.y, v.z); }
+  clone() { return new V(this.x, this.y, this.z); }
+  add(v) { return this.set(this.x + v.x, this.y + v.y, this.z + v.z); }
+  sub(v) { return this.set(this.x - v.x, this.y - v.y, this.z - v.z); }
+  addScaledVector(v, s) { return this.set(this.x + v.x * s, this.y + v.y * s, this.z + v.z * s); }
+  multiplyScalar(s) { return this.set(this.x * s, this.y * s, this.z * s); }
+  dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
+  crossVectors(a, b) { return this.set(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+  length() { return Math.hypot(this.x, this.y, this.z); }
+  normalize() { return this.multiplyScalar(1 / (this.length() || 1)); }
+  lerp(v, t) { return this.set(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t, this.z + (v.z - this.z) * t); }
+  negate() { return this.multiplyScalar(-1); }
+}
+const V3 = () => new V();
+class Q {
+  constructor(x = 0, y = 0, z = 0, w = 1) { this.x = x; this.y = y; this.z = z; this.w = w; }
+  clone() { return new Q(this.x, this.y, this.z, this.w); }
+  copy(q) { this.x = q.x; this.y = q.y; this.z = q.z; this.w = q.w; return this; }
+  // rotation whose columns are r, u, b (b = backwards = -forward)
+  static basis(r, u, b) {
+    const m11 = r.x, m12 = u.x, m13 = b.x, m21 = r.y, m22 = u.y, m23 = b.y, m31 = r.z, m32 = u.z, m33 = b.z;
+    const tr = m11 + m22 + m33, q = new Q();
+    if (tr > 0) { const s = 0.5 / Math.sqrt(tr + 1); q.w = 0.25 / s; q.x = (m32 - m23) * s; q.y = (m13 - m31) * s; q.z = (m21 - m12) * s; }
+    else if (m11 > m22 && m11 > m33) { const s = 2 * Math.sqrt(1 + m11 - m22 - m33); q.w = (m32 - m23) / s; q.x = 0.25 * s; q.y = (m12 + m21) / s; q.z = (m13 + m31) / s; }
+    else if (m22 > m33) { const s = 2 * Math.sqrt(1 + m22 - m11 - m33); q.w = (m13 - m31) / s; q.x = (m12 + m21) / s; q.y = 0.25 * s; q.z = (m23 + m32) / s; }
+    else { const s = 2 * Math.sqrt(1 + m33 - m11 - m22); q.w = (m21 - m12) / s; q.x = (m13 + m31) / s; q.y = (m23 + m32) / s; q.z = 0.25 * s; }
+    return q;
+  }
+  slerp(b, t) {
+    if (t <= 0) return this; if (t >= 1) return this.copy(b);
+    let cos = this.w * b.w + this.x * b.x + this.y * b.y + this.z * b.z, bx = b.x, by = b.y, bz = b.z, bw = b.w;
+    if (cos < 0) { cos = -cos; bx = -bx; by = -by; bz = -bz; bw = -bw; }
+    let k0, k1;
+    if (cos > 0.9995) { k0 = 1 - t; k1 = t; }
+    else { const th = Math.acos(cos), s = Math.sin(th); k0 = Math.sin((1 - t) * th) / s; k1 = Math.sin(t * th) / s; }
+    this.x = this.x * k0 + bx * k1; this.y = this.y * k0 + by * k1; this.z = this.z * k0 + bz * k1; this.w = this.w * k0 + bw * k1;
+    const l = Math.hypot(this.x, this.y, this.z, this.w); this.x /= l; this.y /= l; this.z /= l; this.w /= l;
+    return this;
+  }
+  rot(v) { // rotate vector v by this quaternion
+    const { x, y, z, w } = this, ix = w * v.x + y * v.z - z * v.y, iy = w * v.y + z * v.x - x * v.z, iz = w * v.z + x * v.y - y * v.x, iw = -x * v.x - y * v.y - z * v.z;
+    return new V(ix * w + iw * -x + iy * -z - iz * -y, iy * w + iw * -y + iz * -x - ix * -z, iz * w + iw * -z + ix * -y - iy * -x);
+  }
+}
+const qFrom = (r, u, f) => Q.basis(r, u, f.clone().negate());
+
+// ---------- three bodies, equal masses, softened Newtonian gravity (G = m = 1) ----------
+class Bodies {
+  constructor(s) {
+    const [zc, ub, vb, uc, vc, vbx, vby, vbz, vcx, vcy, vcz] = s;
+    this.x = Float64Array.of(0, 0, 0, ub * 1, vb * 1, 1, uc * zc, vc * zc, zc);
+    this.v = Float64Array.of(0, 0, 0, vbx, vby, vbz, vcx, vcy, vcz);
+    const x = this.x, v = this.v;
+    for (let k = 0; k < 3; k++) {
+      let mx = 0, mv = 0;
+      for (let i = 0; i < 3; i++) { mx += x[3*i+k]; mv += v[3*i+k]; }
+      for (let i = 0; i < 3; i++) { x[3*i+k] -= mx / 3; v[3*i+k] -= mv / 3; }
+    }
+    this.a = new Float64Array(9); this.acc(); this.t = 0;
+    this.x0 = Float64Array.from(this.x); this.v0 = Float64Array.from(this.v); this.t0 = 0;
+    this.xd = Float64Array.from(this.x);
+  }
+  acc() {
+    const x = this.x, a = this.a; a.fill(0);
+    for (let i = 0; i < 3; i++) for (let j = i + 1; j < 3; j++) {
+      const dx = x[3*j]-x[3*i], dy = x[3*j+1]-x[3*i+1], dz = x[3*j+2]-x[3*i+2];
+      const r2 = dx*dx+dy*dy+dz*dz+EPS*EPS, f = 1/(r2*Math.sqrt(r2));
+      a[3*i]+=dx*f; a[3*i+1]+=dy*f; a[3*i+2]+=dz*f; a[3*j]-=dx*f; a[3*j+1]-=dy*f; a[3*j+2]-=dz*f;
+    }
+  }
+  dist(i, j) { const x = this.x; return Math.hypot(x[3*j]-x[3*i], x[3*j+1]-x[3*i+1], x[3*j+2]-x[3*i+2]); }
+  // adaptive kick-drift-kick; never cut a step short, so the path is the same at any frame rate
+  advanceTo(T) {
+    const x = this.x, v = this.v, a = this.a;
+    let guard = 0;
+    while (this.t < T && guard++ < 20000) {
+      this.x0.set(x); this.v0.set(v); this.t0 = this.t;
+      const rmin = Math.min(this.dist(0, 1), this.dist(0, 2), this.dist(1, 2));
+      const h = 0.01 * Math.pow(rmin * rmin + EPS * EPS, 0.75);
+      for (let k = 0; k < 9; k++) { v[k] += 0.5*h*a[k]; x[k] += h*v[k]; }
+      this.acc();
+      for (let k = 0; k < 9; k++) v[k] += 0.5*h*a[k];
+      this.t += h;
+    }
+  }
+  // cubic Hermite between the last two steps: smooth motion even when one step spans several frames
+  display(T) {
+    const h = this.t - this.t0;
+    if (h <= 0) { this.xd.set(this.x); return; }
+    const u = Math.min(1, Math.max(0, (T - this.t0) / h)), u2 = u*u, u3 = u2*u;
+    const h00 = 2*u3 - 3*u2 + 1, h10 = u3 - 2*u2 + u, h01 = -2*u3 + 3*u2, h11 = u3 - u2;
+    for (let k = 0; k < 9; k++) this.xd[k] = h00*this.x0[k] + h10*h*this.v0[k] + h01*this.x[k] + h11*h*this.v[k];
+  }
+  pos(i, out) { return out.set(this.xd[3*i], this.xd[3*i+1], this.xd[3*i+2]); }
+  distD(i, j) { const x = this.xd; return Math.hypot(x[3*j]-x[3*i], x[3*j+1]-x[3*i+1], x[3*j+2]-x[3*i+2]); }
+  escaped() { // some body unbound from the other two and far away
+    const x = this.x, v = this.v;
+    for (let i = 0; i < 3; i++) {
+      const j = (i + 1) % 3, k = (i + 2) % 3;
+      const dr = [0, 1, 2].map((q) => x[3*i+q] - (x[3*j+q] + x[3*k+q]) / 2);
+      const dv = [0, 1, 2].map((q) => v[3*i+q] - (v[3*j+q] + v[3*k+q]) / 2);
+      const rr = Math.hypot(...dr), vv = dv[0]**2 + dv[1]**2 + dv[2]**2, rv = dr[0]*dv[0] + dr[1]*dv[1] + dr[2]*dv[2];
+      if (rr > 5 && 0.5 * (2/3) * vv - 2 / rr > 0 && rv > 0) return true;
+    }
+    return false;
+  }
+}
+
+// ---------- viewport ----------
+const view = { W: 1, H: 1, aspect: 1, vfov: 50, tanV: 0.466, e: 0.01, sysVfov: 30, sysTanV: 0.27, dpr: 1 };
+function measure() {
+  view.W = innerWidth; view.H = innerHeight; view.aspect = view.W / view.H;
+  let vfov = P.fov;
+  const needTan = Math.tan(P.hfovMin * D2R / 2) / view.aspect;
+  if (needTan > Math.tan(vfov * D2R / 2)) vfov = Math.min(85, 2 * Math.atan(needTan) / D2R);
+  view.vfov = vfov; view.tanV = Math.tan(vfov * D2R / 2);
+  view.e = P.rLook / view.tanV; // the text card (2·rLook tall) fills the screen height at distance e
+  let sv = P.sysFov;
+  const needS = Math.tan(P.sysFov * 0.8 * D2R / 2) / view.aspect;
+  if (needS > Math.tan(sv * D2R / 2)) sv = Math.min(60, 2 * Math.atan(needS) / D2R);
+  view.sysVfov = sv; view.sysTanV = Math.tan(sv * D2R / 2);
+}
+
+// ---------- story ----------
+class Story {
+  constructor(mode, startIdx = 0) {
+    this.startIdx = startIdx;
+    this.b = new Bodies(STARTS[startIdx]);
+    this.mode = mode;             // intro | zoom | system | text
+    this.realT = 0; this.simT = 0; this.rampT = 0; this.big = false; this.fadeOut = 0;
+    this.z = this.zTarget = mode === 'system' ? 1 : 0; // 0 = first person on the text, 1 = whole system
+    this.auto = null;
+    this.aim = this.midDir(V3()); this.up = new V(0, 1, 0); this.orthoUp();
+    this.trails = [[], [], []]; this.nextTrail = 0;
+    this.hist = []; this.nextHist = 0;
+  }
+  midDir(out) { // towards B and C, weighted by closeness, so an incoming planet pulls the view
+    const x = this.b.xd; out.set(0, 0, 0);
+    for (const i of [B, C]) {
+      const dx = x[3*i]-x[0], dy = x[3*i+1]-x[1], dz = x[3*i+2]-x[2];
+      const d = Math.hypot(dx, dy, dz), w = 1 / (d * d * d);
+      out.x += dx * w; out.y += dy * w; out.z += dz * w;
+    }
+    return out.normalize();
+  }
+  bigness() { return P.rLook / (Math.min(this.b.distD(A, B), this.b.distD(A, C)) * view.tanV); }
+  orthoUp() { this.up.addScaledVector(this.aim, -this.up.dot(this.aim)).normalize(); }
+  update(dt) {
+    this.realT += dt;
+    const intro = META[this.startIdx] / P.crossAt;
+    let rate;
+    if (this.mode === 'system') rate = P.sysRate;
+    else if (!this.big) rate = intro * Math.min(1, Math.max(P.slowMin, P.slowFrom / this.bigness()));
+    else {
+      if (this.rate0 === undefined) this.rate0 = this.lastRate ?? intro;
+      rate = this.rate0 + (P.sysRate - this.rate0) * ease(clamp01(this.rampT / P.zoomLen));
+    }
+    this.lastRate = rate;
+    this.simT += rate * dt;
+    this.b.advanceTo(this.simT);
+    this.b.display(this.simT);
+    const near = smooth(0.03, 0.14, this.bigness());
+    const k = 1 - Math.exp(-dt / (P.camLag * (1 - 0.75 * near)));
+    this.aim.lerp(this.midDir(V3()), k).normalize(); this.orthoUp();
+    if (!this.big && this.bigness() > P.zoomAt) {
+      this.big = true;
+      if (this.mode === 'intro') this.zoomTo(1, P.zoomLen);
+    }
+    if (this.big) this.rampT += dt;
+    if (this.auto) {
+      const a = this.auto; a.t += dt;
+      this.zTarget = a.from + (a.to - a.from) * clamp01(a.t / a.len);
+      if (a.t >= a.len) this.auto = null;
+    }
+    this.z += (this.zTarget - this.z) * (1 - Math.exp(-dt / 0.12));
+    if (Math.abs(this.z - this.zTarget) < 2e-4) this.z = this.zTarget;
+    if (this.mode !== 'intro' || this.z > 0) {
+      const m = this.z >= 1 ? 'system' : this.z <= 0 ? 'text' : 'zoom';
+      if (m === 'system' && this.mode !== 'system') { try { localStorage.setItem('tb-seen', '1'); } catch (_) {} }
+      this.mode = m;
+    }
+    while (this.nextHist <= this.simT) {
+      for (let i = 0; i < 3; i++) this.hist.push(this.b.pos(i, V3()));
+      if (this.hist.length > 600) this.hist.splice(0, this.hist.length - 600);
+      this.nextHist = Math.max(this.nextHist + 0.05, this.simT - 10);
+    }
+    while (this.nextTrail <= this.simT) {
+      for (let i = 0; i < 3; i++) {
+        const tr = this.trails[i]; tr.push(this.b.pos(i, V3()));
+        if (tr.length > P.trailDots) tr.shift();
+      }
+      this.nextTrail = Math.max(this.nextTrail + P.trailStep, this.simT - P.trailStep * P.trailDots);
+    }
+  }
+  zoomTo(to, len) {
+    const full = to < this.zTarget ? P.zoomInLen : P.zoomLen;
+    this.auto = { from: this.zTarget, to, t: 0, len: len ?? Math.max(0.4, full * Math.abs(to - this.zTarget)) };
+  }
+  fpFrame(F) { // first-person camera riding on A, aimed so the incoming planets sit at (dotX, dotY)
+    const f0 = this.aim, u0 = this.up;
+    const r0 = V3().crossVectors(f0, u0).normalize();
+    const tx = P.dotX * view.tanV * view.aspect, ty = P.dotY * view.tanV;
+    F.f.copy(f0).addScaledVector(r0, -tx).addScaledVector(u0, -ty).normalize();
+    F.r.crossVectors(F.f, u0).normalize();
+    F.u.crossVectors(F.r, F.f);
+    this.b.pos(A, F.pos).addScaledVector(F.f, -view.e);
+    return F;
+  }
+}
+// orbit time of the first B–C close pass for each start (sets the intro pace)
+const META = STARTS.map((s) => {
+  const b = new Bodies(s); let prev = b.dist(B, C), dec = false, guard = 0;
+  while (guard++ < 200000) {
+    b.advanceTo(b.t + 1e-4);
+    const d = b.dist(B, C);
+    if (d < prev) dec = true; else if (dec) break;
+    prev = d;
+  }
+  return b.t;
+});
+
+// ---------- GL ----------
+const PLANET_FS = `#version 300 es
+precision highp float;
+uniform vec2 uC[3]; uniform float uR[3]; uniform float uStyle[3];
+uniform mat3 uRot[3]; uniform float uFade[3]; uniform float uAlpha[3];
+uniform vec3 uL; uniform float uDpr, uHatch, uLine; uniform float uHi[3]; uniform float uDetail[3];
+out vec4 outColor;
+float AA;
+float lineInk(float d, float hw){ return 1.0 - smoothstep(hw - AA, hw + AA, d); }
+float hatchInk(float t, vec2 p){
+  if (t <= 0.001) return 0.0;
+  float per = uHatch;
+  float d1 = abs(fract((p.x + p.y) * 0.70710678 / per) - 0.5) * per;
+  float d2 = abs(fract((p.x - p.y) * 0.70710678 / per) - 0.5) * per;
+  float wMin = 0.6 / uDpr;
+  float w1 = clamp(t * 2.0, 0.0, 1.0) * per * 0.3;
+  float w2 = clamp(t * 2.0 - 1.0, 0.0, 1.0) * per * 0.3;
+  float i1 = lineInk(d1, max(w1, wMin)) * min(1.0, w1 / wMin);
+  float i2 = lineInk(d2, max(w2, wMin)) * min(1.0, w2 / wMin);
+  return max(max(i1, i2), smoothstep(0.86, 0.96, t));
+}
+float hash3(vec3 q){ q = fract(q * 0.3183099 + 0.1); q *= 17.0; return fract(q.x * q.y * q.z * (q.x + q.y + q.z)); }
+float vnoise(vec3 x){
+  vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash3(i), hash3(i + vec3(1,0,0)), f.x), mix(hash3(i + vec3(0,1,0)), hash3(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash3(i + vec3(0,0,1)), hash3(i + vec3(1,0,1)), f.x), mix(hash3(i + vec3(0,1,1)), hash3(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 q){ float v = 0.0, a = 0.5; for (int k = 0; k < 4; k++) { v += a * vnoise(q); q = q * 2.03 + 1.7; a *= 0.5; } return v; }
+const vec3 CRATER[4] = vec3[4](vec3(0.55,0.45,0.7), vec3(-0.45,-0.1,0.88), vec3(0.15,-0.65,0.74), vec3(-0.6,0.6,-0.5));
+const float CRR[4] = float[4](0.36, 0.26, 0.3, 0.34);
+float bodyInk(int style, vec3 n, vec3 nb, vec2 p, float R){
+  float lam = dot(n, uL);
+  float t = smoothstep(0.55, -0.45, lam);
+  float lines = 0.0;
+  float hw = uLine * 0.32;
+  float k = R * 0.85;
+  if (style == 0) { // a little comic world: continents, wavy sea, ice caps, clouds
+    float h = fbm(nb * 1.25 + vec3(3.1, 7.7, 1.3));
+    float land = smoothstep(0.515, 0.525, h);
+    float coast = lineInk(abs(h - 0.52) * k * 2.2, hw * 0.8);
+    float per = uHatch * 1.25;
+    float wy = p.y + 1.1 * sin(p.x * 0.42 + nb.x * 6.0);
+    float dw = abs(fract(wy / per) - 0.5) * per;
+    float sea = lineInk(dw, mix(0.35, 1.3, t) * 0.5 + 0.15) * smoothstep(0.02, 0.15, t + 0.12);
+    vec2 cell = fract(p / 3.2) - 0.5;
+    float stip = lineInk(length(cell) * 3.2, sqrt(max(t, 0.0)) * 1.15) * step(0.05, t);
+    float ink = mix(sea, stip, land);
+    float pole = abs(nb.y) - 0.84;
+    if (pole > 0.0) ink = 0.0;
+    float capLine = lineInk(abs(pole) * k * 2.2, hw * 0.8);
+    float cl = fbm(nb * 1.8 + vec3(11.0, 2.0, 5.0));
+    float cloud = smoothstep(0.655, 0.665, cl);
+    float cloudLine = lineInk(abs(cl - 0.66) * k * 2.2, hw * 0.7);
+    ink = mix(max(ink, max(coast, capLine)), 0.0, cloud);
+    ink = max(ink, cloudLine);
+    return max(ink, max(hatchInk(max(t - 0.45, 0.0) * 1.8, p), smoothstep(0.86, 0.96, t)));
+  } else if (style == 1) { // cratered moon
+    for (int i = 0; i < 4; i++) {
+      float ang = acos(clamp(dot(nb, normalize(CRATER[i])), -1.0, 1.0)) - CRR[i];
+      if (ang < 0.0) t = min(1.0, t + 0.22);
+      lines = max(lines, lineInk(abs(ang) * k * max(n.z, 0.35), hw));
+    }
+  } else { // banded giant with a storm
+    float y = nb.y;
+    float bnd = floor((y + 1.0) * 3.5);
+    if (mod(bnd, 2.0) == 1.0) t = min(1.0, t + 0.3);
+    float e = abs(fract((y + 1.0) * 3.5 + 0.5) - 0.5) / 3.5;
+    lines = lineInk(e * k, hw * 0.8);
+    vec3 sc = normalize(vec3(0.75, -0.3, 0.6));
+    vec3 d = nb - sc; d.y *= 1.9;
+    float s = length(d);
+    if (s < 0.22) t = max(0.0, t - 0.45);
+    lines = max(lines * step(0.25, s), lineInk(abs(s - 0.22) * k, hw));
+  }
+  return max(hatchInk(t, p), lines);
+}
+void main(){
+  AA = 0.8 / uDpr;
+  vec2 p = gl_FragCoord.xy / uDpr;
+  vec3 col = vec3(0.0); float acc = 0.0;
+  for (int i = 0; i < 3; i++) {
+    float alpha = uAlpha[i]; if (alpha <= 0.0) continue;
+    float R = max(uR[i], 1.0); vec2 dp = p - uC[i];
+    float r = length(dp);
+    if (r > R + 2.0) continue;
+    int style = int(uStyle[i] + 0.5);
+    float cov, ink;
+    float rr = (r / R) * (r / R);
+    float zs = rr < 1.0 ? sqrt(1.0 - rr) : 0.0;
+    float disc = 1.0 - smoothstep(R - AA, R + AA, r);
+    float detail = smoothstep(5.0, 11.0, uR[i]); // far away = a plain ink dot
+    if (detail <= 0.0) { cov = disc; ink = 1.0; }
+    else {
+      vec3 n = vec3(dp / R, zs);
+      float sphInk = bodyInk(style, n, uRot[i] * n, p, R) * uDetail[i];
+      sphInk = max(sphInk, lineInk(R - r, uLine * (1.0 + 0.9 * uHi[i])));
+      cov = disc;
+      ink = mix(1.0, sphInk, detail);
+    }
+    ink *= 1.0 - uFade[i];
+    float a = cov * alpha;
+    col = vec3(1.0 - ink) * a + col * (1.0 - a);
+    acc = a + acc * (1.0 - a);
+  }
+  if (acc <= 0.0) discard;
+  outColor = vec4(col, acc);
+}`;
+const PLANET_VS = `#version 300 es
+in vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`;
+const TRAIL_VS = `#version 300 es
+in vec3 aPos; uniform float uDpr, uSize; out float vAge; out float vSize;
+void main(){
+  vAge = aPos.z;
+  gl_Position = vec4(aPos.xy, 0.0, 1.0);
+  vSize = uSize * uDpr * (1.0 - 0.45 * aPos.z) + 1.0;
+  gl_PointSize = vSize;
+}`;
+const TRAIL_FS = `#version 300 es
+precision highp float;
+uniform float uOpacity; in float vAge; in float vSize; out vec4 outColor;
+void main(){
+  float d = length(gl_PointCoord - 0.5) * vSize;
+  float cov = 1.0 - smoothstep(0.5 * (vSize - 1.0) - 0.6, 0.5 * (vSize - 1.0) + 0.6, d);
+  float a = cov * pow(1.0 - vAge, 0.9) * uOpacity;
+  if (a <= 0.003) discard;
+  outColor = vec4(0.0, 0.0, 0.0, a);
+}`;
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name.replace('[0]', ''); u[name] = gl.getUniformLocation(p, name); }
+  return { p, u };
+}
+let planetProg, trailProg;
+try { planetProg = program(PLANET_VS, PLANET_FS); trailProg = program(TRAIL_VS, TRAIL_FS); }
+catch (err) { canvas.remove(); return; }
+const quadVao = gl.createVertexArray(); gl.bindVertexArray(quadVao);
+const quadBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const qLoc = gl.getAttribLocation(planetProg.p, 'aPos'); gl.enableVertexAttribArray(qLoc); gl.vertexAttribPointer(qLoc, 2, gl.FLOAT, false, 0, 0);
+const TRAIL_MAX = 3 * 400;
+const trailData = new Float32Array(TRAIL_MAX * 3);
+const trailVao = gl.createVertexArray(); gl.bindVertexArray(trailVao);
+const trailBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, trailBuf);
+gl.bufferData(gl.ARRAY_BUFFER, trailData.byteLength, gl.DYNAMIC_DRAW);
+const tLoc = gl.getAttribLocation(trailProg.p, 'aPos'); gl.enableVertexAttribArray(tLoc); gl.vertexAttribPointer(tLoc, 3, gl.FLOAT, false, 0, 0);
+gl.bindVertexArray(null);
+gl.clearColor(1, 1, 1, 1);
+gl.enable(gl.BLEND);
+
+// spin axes and rates (world), one per planet; world -> body basis rows (x, axis, z)
+const SPIN = [[0.35, 1, 0.25, 0.35], [-0.2, 1, 0.1, 0.22], [0.15, 1, -0.3, 0.55]].map(([x, y, z, w]) => {
+  const axis = new V(x, y, z).normalize();
+  const bx = new V(1, 0, 0).addScaledVector(axis, -axis.x).normalize();
+  const bz = V3().crossVectors(bx, axis);
+  return { w, rows: [[bx.x, bx.y, bx.z], [axis.x, axis.y, axis.z], [bz.x, bz.y, bz.z]] };
+});
+const mm = (a, b) => [0, 1, 2].map((i) => [0, 1, 2].map((j) => a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]));
+
+const page = document.getElementById('page');
+const tag = document.getElementById('tag');
+function resize() {
+  measure();
+  view.dpr = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = Math.round(view.W * view.dpr); canvas.height = Math.round(view.H * view.dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+
+// ---------- camera ----------
+const cam = { pos: V3(), q: new Q(), fov: 50 };
+let story;
+const F = { f: V3(), r: V3(), u: V3(), pos: V3() };
+const sys = { dist: 2, n: null, long: null };
+function eig3(c) { // symmetric 3x3 [xx xy xz yy yz zz]; vectors sorted by eigenvalue, largest first
+  const M = [[c[0], c[1], c[2]], [c[1], c[3], c[4]], [c[2], c[4], c[5]]];
+  const E = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 8; sweep++) for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+    if (Math.abs(M[p][q]) < 1e-12) continue;
+    const th = 0.5 * Math.atan2(2 * M[p][q], M[q][q] - M[p][p]), c1 = Math.cos(th), s1 = Math.sin(th);
+    for (let k = 0; k < 3; k++) { const a = M[k][p], b = M[k][q]; M[k][p] = c1*a - s1*b; M[k][q] = s1*a + c1*b; }
+    for (let k = 0; k < 3; k++) { const a = M[p][k], b = M[q][k]; M[p][k] = c1*a - s1*b; M[q][k] = s1*a + c1*b; }
+    for (let k = 0; k < 3; k++) { const a = E[k][p], b = E[k][q]; E[k][p] = c1*a - s1*b; E[k][q] = s1*a + c1*b; }
+  }
+  const idx = [0, 1, 2].sort((i, j) => M[j][j] - M[i][i]);
+  return idx.map((i) => new V(E[0][i], E[1][i], E[2][i]));
+}
+// zoomed-out view: a slanted look at the plane the motion fills (principal components of the recent history)
+function sysPose(dt) {
+  const x = story.b.xd;
+  let spread = 0;
+  for (let i = 0; i < 3; i++) spread = Math.max(spread, Math.hypot(x[3*i], x[3*i+1], x[3*i+2]));
+  const want = Math.max(0.35, spread * (view.aspect < 1 ? 1.55 : 1.25)) / (view.sysTanV * Math.min(1, view.aspect));
+  sys.dist += (want - sys.dist) * (1 - Math.exp(-dt / 1.5));
+  const pts = story.hist.length ? story.hist : [0, 1, 2].map((i) => story.b.pos(i, V3()));
+  const cv = [0, 0, 0, 0, 0, 0];
+  for (const q of pts) { cv[0] += q.x*q.x; cv[1] += q.x*q.y; cv[2] += q.x*q.z; cv[3] += q.y*q.y; cv[4] += q.y*q.z; cv[5] += q.z*q.z; }
+  const vecs = eig3(cv), nNew = vecs[2], lNew = vecs[0];
+  if (!sys.n) { sys.n = nNew.clone(); sys.long = lNew.clone(); }
+  if (nNew.dot(sys.n) < 0) nNew.negate();
+  if (lNew.dot(sys.long) < 0) lNew.negate();
+  const kk = 1 - Math.exp(-dt / 6);
+  sys.n.lerp(nNew, kk).normalize();
+  sys.long.lerp(lNew, kk); sys.long.addScaledVector(sys.n, -sys.long.dot(sys.n)).normalize();
+  const n = sys.n, e1 = sys.long, e2 = V3().crossVectors(n, e1);
+  const ang = P.sysSway * D2R * Math.sin(story.realT * 2 * Math.PI / 80);
+  const long = e1.clone().multiplyScalar(Math.cos(ang)).addScaledVector(e2, Math.sin(ang));
+  const short = V3().crossVectors(n, long);
+  const tau = P.sysTilt * D2R;
+  const f = n.clone().multiplyScalar(Math.cos(tau)).addScaledVector(short, -Math.sin(tau)).negate();
+  let r, u;
+  if (view.aspect >= 1) { r = long.clone(); u = V3().crossVectors(r, f); }
+  else { u = long.clone(); r = V3().crossVectors(f, u); }
+  const roll = P.sysRoll * D2R, cr = Math.cos(roll), sr = Math.sin(roll);
+  const r2 = r.clone().multiplyScalar(cr).addScaledVector(u, sr), u2 = u.clone().multiplyScalar(cr).addScaledVector(r, -sr);
+  return { dist: sys.dist, q: qFrom(r2.normalize(), u2.normalize(), f) };
+}
+const sysFinal = { pos: V3(), fwd: V3() };
+function placeCamera(dt) {
+  story.fpFrame(F);
+  const fpQ = qFrom(F.r, F.u, F.f);
+  const S = sysPose(dt);
+  sysFinal.fwd = S.q.rot(new V(0, 0, -1));
+  sysFinal.pos = sysFinal.fwd.clone().multiplyScalar(-S.dist);
+  if (story.z <= 0) {
+    story.zoomQ = null;
+    cam.pos.copy(F.pos); cam.q.copy(fpQ);
+  } else {
+    if (!story.zoomQ || (story.auto && story.auto.to < story.auto.from)) story.zoomQ = fpQ.clone();
+    const s = story.z;
+    const Apos = story.b.pos(A, V3());
+    // cinematic pull-back: straight back from the planet, exponential distance, lens narrowing;
+    // only in the second half swing round to frame the system
+    const target = Apos.lerp(V3(), smooth(0.5, 1, s));
+    const dw = smooth(0, 0.8, s);
+    const dist = Math.exp(Math.log(view.e) * (1 - dw) + Math.log(S.dist) * dw);
+    const q = story.zoomQ.clone().slerp(S.q, smooth(0.45, 1, s));
+    cam.pos.copy(target).addScaledVector(q.rot(new V(0, 0, -1)), -dist);
+    cam.q.copy(q);
+  }
+  cam.fov = story.z <= 0 ? view.vfov : view.vfov + (view.sysVfov - view.vfov) * smooth(0, 0.6, story.z);
+}
+
+// ---------- hover / click ----------
+const hits = [null, null, null];
+let hover = null;
+function pick(cx, cy) {
+  let best = null, bd = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const h = hits[i]; if (!h || !h.ok) continue;
+    const d = Math.hypot(cx - h.x, cy - h.y), reach = Math.max(h.R, 12) + 6;
+    if (d < reach && d - h.R < bd) { bd = d - h.R; best = i; }
+  }
+  return best;
+}
+function setHover(i) {
+  hover = i;
+  document.body.classList.toggle('hot', i !== null);
+  if (i === null) { tag.style.display = 'none'; return; }
+  tag.textContent = LINKS[i].label;
+  tag.style.display = 'block';
+}
+
+// ---------- render ----------
+const uC = new Float32Array(6), uR = new Float32Array(3), uStyle = new Float32Array(3), uRot = new Float32Array(27);
+const uFade = new Float32Array(3), uAlpha = new Float32Array(3), uHi = new Float32Array(3), uDetail = new Float32Array(3);
+const L = new V(-0.55, 0.6, 0.6).normalize();
+function render(dt) {
+  placeCamera(dt);
+  const cr = cam.q.rot(new V(1, 0, 0)), cu = cam.q.rot(new V(0, 1, 0)), cf = cam.q.rot(new V(0, 0, -1));
+  const tanNow = Math.tan(cam.fov * D2R / 2);
+  const project = (p) => { const c = p.clone().sub(cam.pos), z = c.dot(cf); return { x: c.dot(cr) / (z * tanNow * view.aspect), y: c.dot(cu) / (z * tanNow), z }; };
+  const pxPerUnit = view.H / (2 * tanNow);
+  const textView = story.z <= 0, zs = story.z;
+
+  const items = [];
+  for (let i = 0; i < 3; i++) {
+    const p = story.b.pos(i, V3());
+    const pr = project(p), depth = pr.z;
+    const Rphys = depth > 0 ? P.rLook / depth * pxPerUnit : 0;
+    const depthF = Math.max(1e-4, p.clone().sub(sysFinal.pos).dot(sysFinal.fwd));
+    const Rfinal = Math.max(P.sysFrac * view.H / 2 * Math.pow(sys.dist / depthF, P.depthGain), 1);
+    const w = smooth(0, 1, zs);
+    let R = depth > 0 ? Math.exp(Math.log(Math.max(Rphys, 1e-3)) * (1 - w) + Math.log(Math.max(Rfinal, Rphys * (1 - w) + 1e-3)) * w) : 0;
+    if (story.mode === 'text') R = Math.min(R, P.capFrac * view.H / 2);
+    items.push({ i, depth, x: (pr.x + 1) / 2 * view.W, y: (pr.y + 1) / 2 * view.H, R });
+  }
+  for (const it of items) hits[it.i] = { x: it.x, y: view.H - it.y, R: it.R, ok: zs > 0.97 && it.depth > 0 };
+
+  // the text card is planet A: it shrinks with A, fades fast; A's outline appears right away, detail after
+  const itA = items[A];
+  const RphysA = itA.depth > 0 ? P.rLook / itA.depth * pxPerUnit : 0;
+  const cardScale = textView ? 1 : Math.max(0, view.e * view.tanV / (Math.max(itA.depth, 1e-6) * tanNow)) * (RphysA > 0 ? itA.R / RphysA : 1);
+  const cardAlpha = textView ? 1 : 1 - smooth(0, 0.07, zs);
+  const alphas = [textView ? 0 : smooth(0, 0.08, zs), 1, 1];
+
+  // planets behind the text fade: use the real line boxes
+  const lines = [];
+  if (cardAlpha > 0) {
+    const rg = document.createRange();
+    for (const el of page.children) {
+      rg.selectNodeContents(el);
+      for (const r of rg.getClientRects()) if (r.width >= 1) lines.push({ x0: r.left - 3, x1: r.right + 3, y0: view.H - (r.bottom + 2), y1: view.H - (r.top - 2) });
+    }
+  }
+  items.sort((a, b) => b.depth - a.depth); // far first
+  const C2W = [[cr.x, cu.x, -cf.x], [cr.y, cu.y, -cf.y], [cr.z, cu.z, -cf.z]];
+  items.forEach((it, k) => {
+    const i = it.i;
+    uC[2*k] = it.x; uC[2*k+1] = it.y;
+    uR[k] = it.depth > 0.0005 ? it.R : 0;
+    uStyle[k] = i; uHi[k] = hover === i ? 1 : 0;
+    uDetail[k] = i === A ? smooth(0.08, 0.35, zs) : 1;
+    let fade = 0;
+    if (lines.length && i !== A) {
+      for (const Ln of lines) {
+        const dx = Math.max(Ln.x0 - it.x, 0, it.x - Ln.x1), dy = Math.max(Ln.y0 - it.y, 0, it.y - Ln.y1);
+        const outside = Math.hypot(dx, dy), inside = Math.min(it.x - Ln.x0, Ln.x1 - it.x, it.y - Ln.y0, Ln.y1 - it.y);
+        fade = Math.max(fade, smooth(it.R + 3, -Math.min(it.R, 10), outside > 0 ? outside : -inside));
+      }
+      fade *= P.textFade * cardAlpha;
+    }
+    uFade[k] = fade;
+    const nearFade = 1 - smooth(0.22 * view.H, 0.45 * view.H, it.R);
+    uAlpha[k] = (it.depth > 0.0005 ? alphas[i] : 0) * (1 - story.fadeOut) * (story.mode === 'intro' ? 1 : nearFade);
+    const th = SPIN[i].w * story.realT, c = Math.cos(th), s = Math.sin(th);
+    const M = mm(mm([[c, 0, -s], [0, 1, 0], [s, 0, c]], SPIN[i].rows), C2W);
+    for (let col = 0; col < 3; col++) for (let row = 0; row < 3; row++) uRot[9*k + 3*col + row] = M[row][col];
   });
-  document.addEventListener('click', hide);
-  window.addEventListener('scroll', hide, { passive: true });
+
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  // trails: fade with age, and fade out quickly as you zoom back in
+  const op = smooth(0.45, 0.9, zs) * (1 - story.fadeOut);
+  if (op > 0) {
+    let n = 0;
+    for (let i = 0; i < 3; i++) {
+      const tr = story.trails[i];
+      for (let k = 0; k < tr.length && n < TRAIL_MAX; k++) {
+        const pr = project(tr[k]); if (pr.z <= 0) continue;
+        trailData[3*n] = pr.x; trailData[3*n+1] = pr.y; trailData[3*n+2] = 1 - (k + 1) / P.trailDots; n++;
+      }
+    }
+    gl.useProgram(trailProg.p);
+    gl.uniform1f(trailProg.u.uDpr, view.dpr); gl.uniform1f(trailProg.u.uSize, 3.0); gl.uniform1f(trailProg.u.uOpacity, op);
+    gl.bindVertexArray(trailVao); gl.bindBuffer(gl.ARRAY_BUFFER, trailBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, trailData, 0, n * 3);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArrays(gl.POINTS, 0, n);
+  }
+  const u = planetProg.u;
+  gl.useProgram(planetProg.p);
+  gl.uniform2fv(u.uC, uC); gl.uniform1fv(u.uR, uR); gl.uniform1fv(u.uStyle, uStyle);
+  gl.uniformMatrix3fv(u.uRot, false, uRot); gl.uniform1fv(u.uFade, uFade); gl.uniform1fv(u.uAlpha, uAlpha);
+  gl.uniform1fv(u.uHi, uHi); gl.uniform1fv(u.uDetail, uDetail);
+  gl.uniform3f(u.uL, L.x, L.y, L.z); gl.uniform1f(u.uDpr, view.dpr); gl.uniform1f(u.uHatch, P.hatchPx); gl.uniform1f(u.uLine, P.linePx);
+  gl.bindVertexArray(quadVao);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  if (textView) { page.style.transform = ''; page.style.opacity = ''; }
+  else {
+    const pr = project(story.b.pos(A, V3()));
+    const sx = (pr.x + 1) / 2 * view.W, sy = (1 - pr.y) / 2 * view.H;
+    page.style.transformOrigin = `${view.W / 2 - page.offsetLeft}px ${scrollY + view.H / 2 - page.offsetTop}px`;
+    page.style.transform = `translate(${sx - view.W / 2}px, ${sy - view.H / 2}px) scale(${cardScale})`;
+    page.style.opacity = String(cardAlpha);
+  }
+  document.body.classList.toggle('space', zs >= 1);
+  document.body.classList.toggle('lock', zs > 0);
+  if (hover !== null && hits[hover] && hits[hover].ok) {
+    const h = hits[hover];
+    tag.style.left = `${Math.min(view.W - 150, h.x + Math.max(h.R, 8) + 10)}px`;
+    tag.style.top = `${h.y - 14}px`;
+  } else if (hover !== null) setHover(null);
+}
+
+// ---------- control ----------
+const qs = new URLSearchParams(location.search);
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let seen = false; try { seen = localStorage.getItem('tb-seen') === '1'; } catch (_) {}
+function newStory(mode, idx) { story = new Story(mode, idx); sys.n = null; sys.long = null; }
+let restartIdx = 0;
+function checkEscape(dt) { // a planet flung out for good: dissolve and start a fresh free fall
+  if (story.fadeOut > 0) {
+    story.fadeOut += dt / 1.2;
+    if (story.fadeOut >= 1) {
+      const old = story;
+      restartIdx = (restartIdx + 1) % STARTS.length;
+      newStory(old.z > 0 ? 'system' : 'text', restartIdx);
+      story.z = old.z; story.zTarget = old.zTarget; story.auto = old.auto;
+      story.big = true; story.rampT = P.zoomLen;
+    }
+  } else if (story.big && story.b.escaped()) story.fadeOut = 1e-6;
+}
+function showText() { story.auto = null; story.z = story.zTarget = 0; story.mode = 'text'; scrollTo(0, 0); }
+
+addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') { const i = pick(e.clientX, e.clientY); if (i !== hover) setHover(i); } });
+addEventListener('click', (e) => {
+  if (e.target.closest('a')) return;
+  const i = pick(e.clientX, e.clientY);
+  if (i === null) return;
+  if (LINKS[i].zoom) { setHover(null); scrollTo(0, 0); story.zoomTo(0); }
+  else window.open(LINKS[i].url, '_blank', 'noopener');
+});
+// scroll down zooms out, scroll up zooms in (a page taller than the screen scrolls normally first)
+let lastDir = 0, idle = null;
+function zoomInput(dy) {
+  if (reduced || dy === 0) return false;
+  const atBottom = scrollY + innerHeight >= document.documentElement.scrollHeight - 2;
+  if (story.z <= 0 && (dy < 0 || !atBottom)) return false;
+  story.auto = null; story.big = true;
+  story.zTarget = clamp01(story.zTarget + dy * P.wheelSpeed);
+  lastDir = Math.sign(dy);
+  clearTimeout(idle);
+  idle = setTimeout(() => { if (story.zTarget > 0 && story.zTarget < 1) story.zoomTo(lastDir > 0 ? 1 : 0); }, 250);
+  return true;
+}
+addEventListener('wheel', (e) => {
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * innerHeight : e.deltaY;
+  if (zoomInput(dy)) e.preventDefault();
+}, { passive: false });
+let touchY = null;
+addEventListener('touchstart', (e) => { touchY = e.touches[0].clientY; }, { passive: true });
+addEventListener('touchmove', (e) => {
+  if (touchY === null) return;
+  const y = e.touches[0].clientY, dy = (touchY - y) * 2.5;
+  touchY = y;
+  if (zoomInput(dy)) e.preventDefault();
+}, { passive: false });
+addEventListener('touchend', () => { touchY = null; });
+addEventListener('keydown', (e) => { if (e.key === 'Escape' && story.z > 0) showText(); });
+addEventListener('resize', resize);
+
+// first visit (or a reload) plays the intro; later visits start on the text
+const nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+const reloaded = nav && nav.type === 'reload';
+const first = qs.get('first');
+resize();
+newStory(first === '1' ? 'intro' : first === '0' ? 'text' : (seen && !reloaded ? 'text' : 'intro'), 0);
+const jump = parseFloat(qs.get('t') || '0');
+while (story.realT < jump) { story.update(1 / 60); checkEscape(1 / 60); sysPose(1 / 60); }
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.1, Math.max(0, (now - last) / 1000)); last = now;
+  if (!reduced) { story.update(dt); checkEscape(dt); }
+  render(dt);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
 })();
 </script>
 
