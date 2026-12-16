@@ -47,9 +47,9 @@
 <div id="page">
 <h1>Paul Misterka</h1>
 
-<p>Great to meet you!</p>
+<p id="hi">Great to meet you!</p>
 
-<p>After AWS, microagi, and Palantir, I'm now at EPFL's <a href="https://vilab.epfl.ch/">VILAB</a>. My research focuses on modeling dynamics of non-smooth/chaotic systems for physics and robotics. More generally, I'm interested in complexity science.</p>
+<p>After AWS, microagi, and Palantir, I'm now at EPFL's <a id="vilab" href="https://vilab.epfl.ch/">VILAB</a>. My research focuses on modeling dynamics of non-smooth/chaotic systems for physics and robotics. More generally, I'm interested in complexity science.</p>
 
 <p>In spare time I work on market prediction engines.</p>
 
@@ -70,7 +70,7 @@ if (!gl) { canvas.remove(); return; } // no WebGL2: just the text page
 // ---------- tunables ----------
 const P = {
   hatchPx: 4.5, linePx: 2, wheelSpeed: 0.0015,
-  fov: 50, hfovMin: 44, rLook: 0.0047, dotX: 0.12, dotY: 0.53,
+  fov: 50, hfovMin: 44, rLook: 0.0047, dotX: 0.12, dotY: 0.53, // dotX/Y: fallback if the anchor text is missing
   crossAt: 16, zoomInLen: 1.6, zoomLen: 4.5, sysRate: 0.11, sysFrac: 0.085,
   sysFov: 30, sysTilt: 42, sysSway: 14, sysRoll: -22, depthGain: 1.8, camLag: 0.9,
   slowFrom: 0.025, slowMin: 0.2, zoomAt: 0.05, capFrac: 0.16, textFade: 0.78,
@@ -219,6 +219,20 @@ function measure() {
   const needS = Math.tan(P.sysFov * 0.8 * D2R / 2) / view.aspect;
   if (needS > Math.tan(sv * D2R / 2)) sv = Math.min(60, 2 * Math.atan(needS) / D2R);
   view.sysVfov = sv; view.sysTanV = Math.tan(sv * D2R / 2);
+  measureAnchor();
+}
+// the incoming pair sits at a fixed spot in the text, whatever the screen: level with
+// "Great to meet you!" and straight above the VILAB link (page coordinates, untransformed)
+const anchor = { x: 0, y: 0, ok: false };
+function measureAnchor() {
+  const pg = document.getElementById('page'), hi = document.getElementById('hi'), lab = document.getElementById('vilab');
+  if (!pg || !hi || !lab) { anchor.ok = false; return; }
+  const t = pg.style.transform; pg.style.transform = '';
+  const a = hi.getBoundingClientRect(), b = lab.getClientRects()[0] || lab.getBoundingClientRect();
+  anchor.x = (b.left + b.right) / 2;
+  anchor.y = (a.top + a.bottom) / 2 + scrollY;
+  anchor.ok = true;
+  pg.style.transform = t;
 }
 
 // ---------- story ----------
@@ -296,13 +310,18 @@ class Story {
     const full = to < this.zTarget ? P.zoomInLen : P.zoomLen;
     this.auto = { from: this.zTarget, to, t: 0, len: len ?? Math.max(0.4, full * Math.abs(to - this.zTarget)) };
   }
-  fpFrame(F) { // first-person camera riding on A, aimed so the incoming planets sit at (dotX, dotY)
+  fpFrame(F) { // first-person camera riding on A, aimed so the incoming planets sit on the text anchor
     const f0 = this.aim, u0 = this.up;
-    const r0 = V3().crossVectors(f0, u0).normalize();
-    const tx = P.dotX * view.tanV * view.aspect, ty = P.dotY * view.tanV;
-    F.f.copy(f0).addScaledVector(r0, -tx).addScaledVector(u0, -ty).normalize();
-    F.r.crossVectors(F.f, u0).normalize();
-    F.u.crossVectors(F.r, F.f);
+    const nx = anchor.ok ? anchor.x / view.W * 2 - 1 : P.dotX;
+    const ny = anchor.ok ? 1 - (anchor.y - scrollY) / view.H * 2 : P.dotY;
+    const tx = nx * view.tanV * view.aspect, ty = ny * view.tanV, n = Math.hypot(tx, ty, 1);
+    // solve f0 = (tx·r + ty·u + f) / n for the camera basis (a few fixed-point steps)
+    F.r.crossVectors(f0, u0).normalize(); F.u.copy(u0);
+    for (let it = 0; it < 4; it++) {
+      F.f.copy(f0).multiplyScalar(n).addScaledVector(F.r, -tx).addScaledVector(F.u, -ty).normalize();
+      F.r.crossVectors(F.f, u0).normalize();
+      F.u.crossVectors(F.r, F.f);
+    }
     this.b.pos(A, F.pos).addScaledVector(F.f, -view.e);
     return F;
   }
@@ -758,6 +777,7 @@ addEventListener('touchmove', (e) => {
 addEventListener('touchend', () => { touchY = null; });
 addEventListener('keydown', (e) => { if (e.key === 'Escape' && story.z > 0) showText(); });
 addEventListener('resize', resize);
+if (document.fonts) document.fonts.ready.then(measureAnchor);
 
 // first visit (or a reload) plays the intro; later visits start on the text
 const nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
