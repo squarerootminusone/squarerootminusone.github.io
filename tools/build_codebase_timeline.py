@@ -423,7 +423,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>__REPO_NAME__ — Codebase Tree &amp; Dependency Timeline</title>
-<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
 <style>
   :root {
     --bg: #05070c; --panel: #0b101b; --panel2: #121a2b; --border: #1e2a42;
@@ -621,6 +620,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <script>
 const DATA = __DATA_JSON__;
+function bootTimeline() {
 const UI = DATA.ui;
 
 const SUB_META = {};
@@ -1745,6 +1745,23 @@ window.addEventListener("resize", resizeCanvas);
 computeSpark();
 resizeCanvas();
 buildGraph(DATA.snapshots.length - 1, false);
+requestAnimationFrame(() => { resizeCanvas(); fitView(false); });
+}
+(function loadD3(urls) {
+  if (window.d3) { bootTimeline(); return; }
+  if (!urls.length) {
+    document.getElementById("ms-msg").textContent = "Failed to load D3.js from CDN.";
+    return;
+  }
+  const s = document.createElement("script");
+  s.src = urls[0];
+  s.onload = () => bootTimeline();
+  s.onerror = () => loadD3(urls.slice(1));
+  document.head.appendChild(s);
+})([
+  "https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js",
+  "https://unpkg.com/d3@7/dist/d3.min.js",
+]);
 </script>
 </body>
 </html>
