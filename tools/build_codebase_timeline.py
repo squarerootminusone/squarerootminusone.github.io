@@ -339,6 +339,17 @@ def resolve_edges(entries, path_to_id, imports_by_blob, cfg):
     return sorted(edges)
 
 
+def detect_github_url(repo, cfg):
+    if cfg.get("github_url"):
+        return cfg["github_url"].rstrip("/")
+    r = subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo, capture_output=True, text=True)
+    if r.returncode != 0:
+        return ""
+    url = r.stdout.strip()
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url)
+    return f"https://github.com/{m.group(1)}" if m else ""
+
+
 def collect_data(repo, cfg, first_parent=0, all_dirs=False):
     included = make_filter(cfg, all_dirs=all_dirs)
     milestones = resolve_milestones(repo, cfg, first_parent=first_parent)
@@ -390,6 +401,7 @@ def collect_data(repo, cfg, first_parent=0, all_dirs=False):
 
     ui = {
         "repo": cfg.get("repo", repo.name),
+        "github_url": detect_github_url(repo, cfg),
         "dot_colors": cfg.get("dot_colors", ["#60a5fa", "#a78bfa"]),
         "subsystems": cfg.get("subsystems", []),
         "subsystem_rules": cfg.get("subsystem_rules", []),
@@ -470,6 +482,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .aside-head { padding: 10px 13px; border-bottom: 1px solid var(--border); }
   .ms-tag { display: inline-block; background: #1b2c4c; color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; font-size: 11.5px; padding: 2px 7px; border-radius: 5px; }
   .ms-sha { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted); margin-left: 5px; }
+  .ms-sha a { color: inherit; text-decoration: none; }
+  .ms-sha a:hover { color: var(--accent); text-decoration: underline; }
   .ms-date { font-size: 10.5px; color: var(--muted); float: right; margin-top: 2px; font-variant-numeric: tabular-nums; }
   .ms-msg { margin-top: 6px; font-size: 12px; line-height: 1.38; color: #dbe5f4; }
   .diff-summary { display: flex; gap: 10px; margin-top: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -477,6 +491,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   #node-card { display: none; padding: 9px 13px; border-bottom: 1px solid var(--border); background: #090e18; max-height: 48%; overflow-y: auto; }
   #node-card .nc-top { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
   #node-card .nc-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--accent); flex: 1; word-break: break-all; font-weight: 600; }
+  #node-card .nc-path a { color: inherit; text-decoration: none; }
+  #node-card .nc-path a:hover { text-decoration: underline; }
+  .gh-link { color: var(--muted); text-decoration: none; font-size: 11px; padding: 0 3px; flex-shrink: 0; }
+  .gh-link:hover { color: var(--accent); }
   #node-card .nc-close { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 3px; flex-shrink: 0; }
   #node-card .nc-close:hover { color: var(--text); }
   #node-card .nc-desc { font-size: 11.5px; line-height: 1.42; color: #dbe5f4; margin-bottom: 7px; }
@@ -1227,9 +1245,19 @@ function hitTest(clientX, clientY) {
   return best;
 }
 
+function githubUrlFor(path, isDir = false) {
+  if (!UI.github_url) return "";
+  const snap = DATA.snapshots[state.idx];
+  const ref = snap ? snap.sha : "main";
+  const enc = path ? path.split("/").map(encodeURIComponent).join("/") : "";
+  if (isDir) return enc ? `${UI.github_url}/tree/${ref}/${enc}` : `${UI.github_url}/tree/${ref}`;
+  return `${UI.github_url}/blob/${ref}/${enc}`;
+}
+
 canvas.addEventListener("mousemove", e => {
   const hit = hitTest(e.clientX, e.clientY);
   if (hit !== state.hovered) { state.hovered = hit; drawGraph(); }
+  canvas.style.cursor = hit ? "pointer" : "grab";
   if (!hit) { tooltip.style("display", "none"); return; }
   const d = state.currentDiff;
   const pct = d.totalLoc ? (100 * hit.loc / d.totalLoc).toFixed(2) : "0";
@@ -1237,33 +1265,47 @@ canvas.addEventListener("mousemove", e => {
     ? `<span>Cluster</span><b>${(SUB_META[hit.sub] || SUB_META[DEFAULT_SUB]).label}</b>`
     : `<span>Fan-in / out</span><b>${hit.fanIn} in &middot; ${hit.fanOut} out</b>
        <span>Change</span><b class="${hit.diffKind === "add" ? "pos" : hit.diffKind === "mod" ? "mod" : ""}">${hit.diffKind === "add" ? "NEW" : hit.diffKind === "mod" ? ((hit.dLoc >= 0 ? "+" : "") + hit.dLoc + " LOC") : "unchanged"}</b>`;
+  const ghHint = (!hit.isDir && UI.github_url)
+    ? `<div style="margin-top:4px;font-size:10px;color:#60a5fa">Click to open on GitHub &#8599;</div>`
+    : "";
   tooltip.html(`
     <div class="tp-path">${hit.path || hit.name}${hit.isDir ? "/" : ""}</div>
     <div class="tp-grid">
       <span>LOC</span><b>${hit.loc.toLocaleString()} (${pct}%)</b>
       <span>Size</span><b>${fmtBytes(hit.bytes)}</b>
       ${extra}
-    </div>`)
+    </div>${ghHint}`)
     .style("display", "block")
     .style("left", Math.min(window.innerWidth - 350, e.clientX + 14) + "px")
-    .style("top", Math.min(window.innerHeight - 135, e.clientY + 14) + "px");
+    .style("top", Math.min(window.innerHeight - 145, e.clientY + 14) + "px");
 });
-canvas.addEventListener("mouseleave", () => { state.hovered = null; tooltip.style("display", "none"); drawGraph(); });
+canvas.addEventListener("mouseleave", () => { state.hovered = null; canvas.style.cursor = "grab"; tooltip.style("display", "none"); drawGraph(); });
 
 let downXY = null;
 canvas.addEventListener("mousedown", e => { downXY = [e.clientX, e.clientY]; });
-canvas.addEventListener("mouseup", e => {
+canvas.addEventListener("click", e => {
   if (!downXY) return;
   const dist = Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]);
   downXY = null;
   if (dist > 5) return;
   const hit = hitTest(e.clientX, e.clientY);
-  if (hit) selectNode(hit.id);
-  else selectNode("");
+  if (hit) {
+    if (!hit.isDir && UI.github_url) {
+      selectNode(hit.id, true);
+      window.open(githubUrlFor(hit.path, false), "_blank", "noopener");
+    } else if (hit.isDir && (e.metaKey || e.ctrlKey) && UI.github_url) {
+      selectNode(hit.id, true);
+      window.open(githubUrlFor(hit.path, true), "_blank", "noopener");
+    } else {
+      selectNode(hit.id);
+    }
+  } else {
+    selectNode("");
+  }
 });
 
-function selectNode(id) {
-  state.selectedId = (id && id === state.selectedId) ? "" : (id || "");
+function selectNode(id, keepOpen = false) {
+  state.selectedId = (!keepOpen && id && id === state.selectedId) ? "" : (id || "");
   if (state.selectedId) renderNodeCard(state.selectedId);
   else document.getElementById("node-card").style.display = "none";
   drawGraph();
@@ -1279,7 +1321,14 @@ function renderNodeCard(id) {
   const card = document.getElementById("node-card");
   if (!n) { card.style.display = "none"; return; }
   card.style.display = "block";
-  document.getElementById("nc-path").textContent = (n.path || n.name) + (n.isDir ? "/" : "");
+  const ncPathEl = document.getElementById("nc-path");
+  const ncLabel = (n.path || n.name) + (n.isDir ? "/" : "");
+  const ncUrl = githubUrlFor(n.path, n.isDir);
+  if (ncUrl) {
+    ncPathEl.innerHTML = `<a href="${escHtml(ncUrl)}" target="_blank" rel="noopener" title="Open on GitHub">${escHtml(ncLabel)} &#8599;</a>`;
+  } else {
+    ncPathEl.textContent = ncLabel;
+  }
 
   const descEl = document.getElementById("nc-desc");
   const chipsEl = document.getElementById("nc-chips");
@@ -1355,7 +1404,12 @@ document.getElementById("nc-close").onclick = () => selectNode("");
 function updateUI() {
   const snap = DATA.snapshots[state.idx], d = state.currentDiff;
   document.getElementById("ms-tag").textContent = snap.label;
-  document.getElementById("ms-sha").textContent = snap.sha;
+  const shaEl = document.getElementById("ms-sha");
+  if (UI.github_url) {
+    shaEl.innerHTML = `<a href="${escHtml(UI.github_url + "/commit/" + snap.sha)}" target="_blank" rel="noopener" title="View commit on GitHub">${escHtml(snap.sha)}</a>`;
+  } else {
+    shaEl.textContent = snap.sha;
+  }
   document.getElementById("ms-date").textContent = snap.date.slice(0, 16);
   document.getElementById("ms-msg").textContent = snap.msg;
   document.getElementById("tl-counter").textContent = `${snap.date.slice(0, 16)} · ${state.idx + 1}/${DATA.snapshots.length}`;
@@ -1404,7 +1458,10 @@ function renderAsideList() {
     el.innerHTML = d.changes.slice(0, 140).map(c => {
       const delta = (c.dLoc >= 0 ? "+" : "") + c.dLoc.toLocaleString() + " L";
       const cls = c.kind === "add" ? "pos" : c.kind === "del" ? "neg" : (c.dLoc >= 0 ? "mod" : "pos");
-      return `<div class="change-row" data-id="${c.path}" title="${c.path}"><span class="badge ${c.kind}">${c.kind.toUpperCase()}</span><span class="change-path">${c.path}</span><span class="change-delta ${cls}">${delta}</span></div>`;
+      const gh = (c.kind !== "del" && UI.github_url)
+        ? `<a class="gh-link" href="${escHtml(githubUrlFor(c.path, false))}" target="_blank" rel="noopener" title="Open on GitHub" onclick="event.stopPropagation()">&#8599;</a>`
+        : "";
+      return `<div class="change-row" data-id="${c.path}" title="${c.path}"><span class="badge ${c.kind}">${c.kind.toUpperCase()}</span><span class="change-path">${c.path}</span><span class="change-delta ${cls}">${delta}</span>${gh}</div>`;
     }).join("");
   } else if (state.tab === "clusters") {
     const agg = new Map();
@@ -1426,9 +1483,12 @@ function renderAsideList() {
     });
     return;
   } else if (state.tab === "largest") {
-    el.innerHTML = [...d.files].sort((a, b) => b.loc - a.loc).slice(0, 100).map(f =>
-      `<div class="change-row" data-id="${f.path}" title="${f.path}"><span class="swatch" style="background:${(SUB_META[f.sub] || SUB_META[DEFAULT_SUB]).color}"></span><span class="change-path">${f.path}</span><span class="change-delta" style="color:var(--muted)">${f.loc.toLocaleString()} L</span></div>`
-    ).join("");
+    el.innerHTML = [...d.files].sort((a, b) => b.loc - a.loc).slice(0, 100).map(f => {
+      const gh = UI.github_url
+        ? `<a class="gh-link" href="${escHtml(githubUrlFor(f.path, false))}" target="_blank" rel="noopener" title="Open on GitHub" onclick="event.stopPropagation()">&#8599;</a>`
+        : "";
+      return `<div class="change-row" data-id="${f.path}" title="${f.path}"><span class="swatch" style="background:${(SUB_META[f.sub] || SUB_META[DEFAULT_SUB]).color}"></span><span class="change-path">${f.path}</span><span class="change-delta" style="color:var(--muted)">${f.loc.toLocaleString()} L</span>${gh}</div>`;
+    }).join("");
   } else {
     const delTh = UI.del_dot_thresh || -300;
     el.innerHTML = sparkRows.map((row, i) => {
