@@ -93,8 +93,9 @@ def extract_leading_comment(text, prefix="#"):
             break
         if prefix != "/*" and s.startswith(prefix):
             body = s[len(prefix):].strip(" -*=/")
-            if body:
-                lines.append(body)
+            if not body or body.startswith(("@section", "@if", "@elif", "@else", "@endif", "@ts-", "eslint-", "prettier-", "noqa", "type:", "fmt:", "ruff:", "pragma:")):
+                continue
+            lines.append(body)
         else:
             break
     return clean_doc("\n".join(lines))
@@ -774,6 +775,7 @@ const sim = d3.forceSimulation()
 
 const zoom = d3.zoom()
   .scaleExtent([0.12, 12])
+  .clickDistance(6)
   .on("zoom", e => { state.transform = e.transform; drawGraph(); });
 
 d3.select(canvas).call(zoom);
@@ -1344,12 +1346,13 @@ canvas.addEventListener("mousemove", e => {
 canvas.addEventListener("mouseleave", () => { state.hovered = null; canvas.style.cursor = "grab"; tooltip.style("display", "none"); drawGraph(); });
 
 let downXY = null;
-canvas.addEventListener("mousedown", e => { downXY = [e.clientX, e.clientY]; });
+canvas.addEventListener("pointerdown", e => { downXY = [e.clientX, e.clientY]; }, true);
 canvas.addEventListener("click", e => {
-  if (!downXY) return;
-  const dist = Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]);
-  downXY = null;
-  if (dist > 5) return;
+  if (downXY) {
+    const dist = Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]);
+    downXY = null;
+    if (dist > 6) return;
+  }
   const hit = hitTest(e.clientX, e.clientY);
   if (hit) {
     if ((e.metaKey || e.ctrlKey) && UI.github_url) {
