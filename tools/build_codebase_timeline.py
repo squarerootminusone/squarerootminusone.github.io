@@ -423,6 +423,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>__REPO_NAME__ — Codebase Tree &amp; Dependency Timeline</title>
+<link rel="icon" type="image/svg+xml" href="__FAVICON_HREF__" />
 <style>
   :root {
     --bg: #05070c; --panel: #0b101b; --panel2: #121a2b; --border: #1e2a42;
@@ -1782,8 +1783,25 @@ def main():
     data = collect_data(repo, cfg, first_parent=args.first_parent, all_dirs=args.all_dirs)
     payload = json.dumps(data, separators=(",", ":"))
     c0, c1 = data["ui"]["dot_colors"]
+    ec0, ec1 = c0.replace("#", "%23"), c1.replace("#", "%23")
+    favicon_href = (
+        "data:image/svg+xml,"
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+        "<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>"
+        f"<stop offset='0%25' stop-color='{ec0}'/><stop offset='100%25' stop-color='{ec1}'/>"
+        "</linearGradient></defs>"
+        "<rect width='64' height='64' rx='14' fill='%2305070c'/>"
+        f"<g stroke='url(%23g)' stroke-width='3.5' stroke-linecap='round' opacity='0.85'>"
+        "<line x1='32' y1='17' x2='18' y2='45'/><line x1='32' y1='17' x2='46' y2='45'/>"
+        "<line x1='18' y1='45' x2='46' y2='45'/></g>"
+        f"<circle cx='32' cy='17' r='7.5' fill='{ec0}'/>"
+        f"<circle cx='18' cy='45' r='6.5' fill='{ec1}'/>"
+        f"<circle cx='46' cy='45' r='6.5' fill='{ec0}'/>"
+        "</svg>"
+    )
     html = (HTML_TEMPLATE
             .replace("__REPO_NAME__", data["repo"])
+            .replace("__FAVICON_HREF__", favicon_href)
             .replace("__DOT_C0__", c0)
             .replace("__DOT_C1__", c1)
             .replace("__DATA_JSON__", payload))
