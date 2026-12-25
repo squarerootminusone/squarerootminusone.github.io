@@ -19,6 +19,11 @@ from pathlib import Path
 IMPORT_FROM_RE = re.compile(r"^\s*from\s+(\.{1,4}[\w.]*|[A-Za-z_][\w.]*)\s+import\s+([^\n#\\]+)", re.M)
 IMPORT_MOD_RE = re.compile(r"^\s*import\s+([A-Za-z_][\w., \t]*)", re.M)
 TOML_BASE_RE = re.compile(r'^\s*base\s*=\s*"([^"]+)"', re.M)
+JS_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|interface|type|enum)\s+([A-Za-z_]\w*)",
+    re.M,
+)
+CUDA_SECTION_RE = re.compile(r"^\s*//\s*@section\s+([A-Za-z_][\w.-]*)", re.M)
 CUDA_KERNEL_RE = re.compile(r"__global__\s+(?:void|[\w:<>*]+\s+)\s*([A-Za-z_]\w*)\s*\(")
 CUDA_DEV_RE = re.compile(
     r"(?:__device__|kernel\s+void)\s+(?:__forceinline__\s+|__noinline__\s+|static\s+|inline\s+)*"
@@ -52,20 +57,42 @@ def clean_doc(text, max_len=240):
 
 def extract_leading_comment(text, prefix="#"):
     lines = []
-    for raw in text.splitlines()[:40]:
+    in_block = False
+    for raw in text.splitlines()[:50]:
         s = raw.strip()
+        if in_block:
+            end = "*/" in s
+            body = s.split("*/", 1)[0].strip(" *")
+            if body:
+                lines.append(body)
+            if end:
+                break
+            continue
         if not s:
             if lines:
                 break
             continue
         if s.startswith("#!") or s.startswith("#SBATCH") or s.startswith("# -*-"):
             continue
-        if s.startswith(prefix):
-            body = s[len(prefix):].strip(" -*=/")
+        if prefix in ("//", "/*") and s.startswith("/*"):
+            after = s[2:]
+            if "*/" in after:
+                body = after.split("*/", 1)[0].strip(" *")
+                if body:
+                    lines.append(body)
+                break
+            body = after.strip(" *")
             if body:
                 lines.append(body)
-        elif prefix == "//" and s.startswith("/*"):
-            body = s[2:].rstrip("*/").strip(" *")
+            in_block = True
+            continue
+        if prefix == "<!--" and s.startswith("<!--"):
+            body = s[4:].split("-->", 1)[0].strip(" -")
+            if body:
+                lines.append(body)
+            break
+        if prefix != "/*" and s.startswith(prefix):
+            body = s[len(prefix):].strip(" -*=/")
             if body:
                 lines.append(body)
         else:
@@ -99,11 +126,20 @@ def summarize_blob(text, ext):
             badges = [f"base:{bases[0]}"]
     elif ext in (".sh", ".bash", ".zsh", ".sbatch"):
         summary = extract_leading_comment(text, "#")
+    elif ext in (".ts", ".tsx", ".js"):
+        summary = extract_leading_comment(text, "//")
+        symbols = list(dict.fromkeys(JS_EXPORT_RE.findall(text)))[:6]
+    elif ext == ".css":
+        summary = extract_leading_comment(text, "/*")
+    elif ext == ".html":
+        m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+        summary = clean_doc(m.group(1)) if m else extract_leading_comment(text, "<!--")
     else:
         summary = extract_leading_comment(text, "//")
         badges = list(dict.fromkeys(CUDA_KERNEL_RE.findall(text)))[:6]
         if not badges:
             badges = list(dict.fromkeys(CUDA_DEV_RE.findall(text)))[:5]
+        symbols = list(dict.fromkeys(CUDA_SECTION_RE.findall(text)))[:6]
     return summary, symbols[:6], badges
 
 
@@ -374,7 +410,7 @@ def collect_data(repo, cfg, first_parent=0, all_dirs=False):
     cuh_enabled = bool(cfg.get("cuh_dirs"))
     loc_map, imports_by_blob, meta_by_blob = scan_blobs(repo, blob_exts, cuh_enabled=cuh_enabled)
     path_to_id, paths, snapshots = {}, [], []
-    latest_blob = {}
+    info_pool, info_key_to_id = [], {}
     for ts, label, sha, dt, msg, entries in trees:
         files = []
         for path, bsha, sz in entries:
@@ -383,21 +419,21 @@ def collect_data(repo, cfg, first_parent=0, all_dirs=False):
                 pid = len(paths)
                 path_to_id[path] = pid
                 paths.append(path)
-            latest_blob[pid] = bsha
-            files.append([pid, loc_map.get(bsha, 0), sz])
+            summary, symbols, badges = meta_by_blob.get(bsha, ("", [], []))
+            if not summary:
+                summary = fallback_summary(path, symbols, badges)
+            ikey = (summary, tuple(symbols), tuple(badges))
+            iid = info_key_to_id.get(ikey)
+            if iid is None:
+                iid = len(info_pool)
+                info_key_to_id[ikey] = iid
+                info_pool.append([summary, symbols, badges])
+            files.append([pid, loc_map.get(bsha, 0), sz, iid])
         edges = resolve_edges(entries, path_to_id, imports_by_blob, cfg)
         snapshots.append({
             "label": label, "sha": sha[:10], "date": dt, "ts": ts, "msg": msg,
             "files": files, "edges": edges,
         })
-
-    file_info = []
-    for pid, path in enumerate(paths):
-        bsha = latest_blob.get(pid)
-        summary, symbols, badges = meta_by_blob.get(bsha, ("", [], []))
-        if not summary:
-            summary = fallback_summary(path, symbols, badges)
-        file_info.append([summary, symbols, badges])
 
     ui = {
         "repo": cfg.get("repo", repo.name),
@@ -414,7 +450,7 @@ def collect_data(repo, cfg, first_parent=0, all_dirs=False):
         "hud_metric": cfg.get("hud_metric", None),
         "del_dot_thresh": cfg.get("del_dot_thresh", -300),
     }
-    return {"repo": ui["repo"], "ui": ui, "paths": paths, "info": file_info, "snapshots": snapshots}
+    return {"repo": ui["repo"], "ui": ui, "paths": paths, "info": info_pool, "snapshots": snapshots}
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -475,6 +511,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   #tooltip { position: fixed; pointer-events: none; z-index: 20; display: none; background: rgba(9,13,22,0.96);
     border: 1px solid #2e4268; border-radius: 8px; padding: 8px 11px; max-width: 340px; box-shadow: 0 12px 32px rgba(0,0,0,0.65); }
   #tooltip .tp-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; word-break: break-all; margin-bottom: 4px; font-weight: 600; color: #f1f5f9; }
+  #tooltip .tp-desc { font-size: 11px; line-height: 1.35; color: #cbd5e1; margin-bottom: 5px; }
   #tooltip .tp-grid { display: grid; grid-template-columns: auto auto; gap: 2px 14px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
   #tooltip .tp-grid b { color: var(--text); }
 
@@ -488,7 +525,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .ms-msg { margin-top: 6px; font-size: 12px; line-height: 1.38; color: #dbe5f4; }
   .diff-summary { display: flex; gap: 10px; margin-top: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
 
-  #node-card { display: none; padding: 9px 13px; border-bottom: 1px solid var(--border); background: #090e18; max-height: 48%; overflow-y: auto; }
+  #node-card { display: none; padding: 9px 13px; border-bottom: 1px solid var(--border); background: #090e18; max-height: 55%; overflow-y: auto; }
   #node-card .nc-top { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
   #node-card .nc-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--accent); flex: 1; word-break: break-all; font-weight: 600; }
   #node-card .nc-path a { color: inherit; text-decoration: none; }
@@ -497,6 +534,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .gh-link:hover { color: var(--accent); }
   #node-card .nc-close { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 3px; flex-shrink: 0; }
   #node-card .nc-close:hover { color: var(--text); }
+  #node-card .nc-snap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 5px; font-size: 10.5px; color: var(--muted); }
+  #node-card .nc-at { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #14223b; color: #93c5fd; }
+  #node-card .nc-prov { font-size: 10.5px; color: var(--muted); line-height: 1.4; margin-bottom: 6px; }
+  #node-card .nc-prov a { color: #93c5fd; cursor: pointer; text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #node-card .nc-prov a:hover { text-decoration: underline; }
   #node-card .nc-desc { font-size: 11.5px; line-height: 1.42; color: #dbe5f4; margin-bottom: 7px; }
   #node-card .nc-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 7px; }
   .nc-chip { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #132038; border: 1px solid #24375a; color: #93c5fd; }
@@ -580,6 +622,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <div id="node-card">
       <div class="nc-top"><span class="nc-path" id="nc-path"></span><button class="nc-close" id="nc-close">&times;</button></div>
+      <div class="nc-snap" id="nc-snap"></div>
+      <div class="nc-prov" id="nc-prov"></div>
       <div class="nc-desc" id="nc-desc"></div>
       <div class="nc-chips" id="nc-chips"></div>
       <div class="nc-deps" id="nc-deps"></div>
@@ -742,12 +786,20 @@ function inScope(path) {
 
 function filteredFiles(snap) {
   const out = [];
-  for (const [pid, loc, bytes] of snap.files) {
+  for (const row of snap.files) {
+    const pid = row[0], loc = row[1], bytes = row[2], iid = row.length >= 4 ? row[3] : pid;
     const path = DATA.paths[pid];
     if (!inScope(path)) continue;
-    out.push({ pid, path, loc, bytes, sub: subsystem(path) });
+    out.push({ pid, path, loc, bytes, iid, sub: subsystem(path) });
   }
   return out;
+}
+
+function getFileInfo(pid, iid) {
+  if (!DATA.info) return ["", [], []];
+  if (iid !== undefined && iid !== null && DATA.info[iid]) return DATA.info[iid];
+  if (pid !== undefined && pid !== null && DATA.info[pid]) return DATA.info[pid];
+  return ["", [], []];
 }
 
 function baseIdx(idx) {
@@ -869,7 +921,7 @@ function buildGraph(idx, animateDelta = true) {
     const x = prev ? prev.x : parent.x + Math.cos(ang) * (24 + Math.random() * 20);
     const y = prev ? prev.y : parent.y + Math.sin(ang) * (24 + Math.random() * 20);
     const node = {
-      id: f.path, path: f.path, name: parts[parts.length - 1], isDir: false,
+      id: f.path, pid: f.pid, iid: f.iid, path: f.path, name: parts[parts.length - 1], isDir: false,
       depth: parts.length, sub: f.sub, loc: f.loc, bytes: f.bytes, r: rad,
       diffKind: st.kind, dLoc: st.dLoc, dBytes: st.dBytes,
       fanIn: 0, fanOut: 0, inSet: new Set(), outSet: new Set(),
@@ -908,7 +960,7 @@ function buildGraph(idx, animateDelta = true) {
   state.impLinks = impLinks;
   state.nodeById = nodeMap;
 
-  if (state.selectedId && !nodeMap.has(state.selectedId)) {
+  if (state.selectedId && state.selectedId.startsWith("dir:") && !nodeMap.has(state.selectedId)) {
     state.selectedId = "";
     document.getElementById("node-card").style.display = "none";
   }
@@ -1246,10 +1298,10 @@ function hitTest(clientX, clientY) {
   return best;
 }
 
-function githubUrlFor(path, isDir = false) {
+function githubUrlFor(path, isDir = false, refOverride = "") {
   if (!UI.github_url) return "";
   const snap = DATA.snapshots[state.idx];
-  const ref = snap ? snap.sha : "main";
+  const ref = refOverride || (snap ? snap.sha : "main");
   const enc = path ? path.split("/").map(encodeURIComponent).join("/") : "";
   if (isDir) return enc ? `${UI.github_url}/tree/${ref}/${enc}` : `${UI.github_url}/tree/${ref}`;
   return `${UI.github_url}/blob/${ref}/${enc}`;
@@ -1266,11 +1318,20 @@ canvas.addEventListener("mousemove", e => {
     ? `<span>Cluster</span><b>${(SUB_META[hit.sub] || SUB_META[DEFAULT_SUB]).label}</b>`
     : `<span>Fan-in / out</span><b>${hit.fanIn} in &middot; ${hit.fanOut} out</b>
        <span>Change</span><b class="${hit.diffKind === "add" ? "pos" : hit.diffKind === "mod" ? "mod" : ""}">${hit.diffKind === "add" ? "NEW" : hit.diffKind === "mod" ? ((hit.dLoc >= 0 ? "+" : "") + hit.dLoc + " LOC") : "unchanged"}</b>`;
-  const ghHint = (!hit.isDir && UI.github_url)
-    ? `<div style="margin-top:4px;font-size:10px;color:#60a5fa">Click to open on GitHub &#8599;</div>`
-    : "";
+  let descHtml = "";
+  if (!hit.isDir) {
+    const raw = getFileInfo(hit.pid, hit.iid)[0] || "";
+    if (raw) {
+      const snip = raw.length > 140 ? raw.slice(0, 137).trimEnd() + "…" : raw;
+      descHtml = `<div class="tp-desc">${escHtml(snip)}</div>`;
+    }
+  }
+  const ghHint = UI.github_url
+    ? `<div style="margin-top:4px;font-size:10px;color:#60a5fa">Click for summary &middot; Cmd/Ctrl+click for GitHub &#8599;</div>`
+    : `<div style="margin-top:4px;font-size:10px;color:#60a5fa">Click for summary</div>`;
   tooltip.html(`
-    <div class="tp-path">${hit.path || hit.name}${hit.isDir ? "/" : ""}</div>
+    <div class="tp-path">${escHtml(hit.path || hit.name)}${hit.isDir ? "/" : ""}</div>
+    ${descHtml}
     <div class="tp-grid">
       <span>LOC</span><b>${hit.loc.toLocaleString()} (${pct}%)</b>
       <span>Size</span><b>${fmtBytes(hit.bytes)}</b>
@@ -1278,7 +1339,7 @@ canvas.addEventListener("mousemove", e => {
     </div>${ghHint}`)
     .style("display", "block")
     .style("left", Math.min(window.innerWidth - 350, e.clientX + 14) + "px")
-    .style("top", Math.min(window.innerHeight - 145, e.clientY + 14) + "px");
+    .style("top", Math.min(window.innerHeight - 175, e.clientY + 14) + "px");
 });
 canvas.addEventListener("mouseleave", () => { state.hovered = null; canvas.style.cursor = "grab"; tooltip.style("display", "none"); drawGraph(); });
 
@@ -1291,12 +1352,9 @@ canvas.addEventListener("click", e => {
   if (dist > 5) return;
   const hit = hitTest(e.clientX, e.clientY);
   if (hit) {
-    if (!hit.isDir && UI.github_url) {
+    if ((e.metaKey || e.ctrlKey) && UI.github_url) {
       selectNode(hit.id, true);
-      window.open(githubUrlFor(hit.path, false), "_blank", "noopener");
-    } else if (hit.isDir && (e.metaKey || e.ctrlKey) && UI.github_url) {
-      selectNode(hit.id, true);
-      window.open(githubUrlFor(hit.path, true), "_blank", "noopener");
+      window.open(githubUrlFor(hit.path, hit.isDir), "_blank", "noopener");
     } else {
       selectNode(hit.id);
     }
@@ -1317,24 +1375,70 @@ function escHtml(s) {
   return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
+function fileHistoryStats(pid, upToIdx) {
+  let firstIdx = -1, lastPresentBefore = -1, firstPresentAfter = -1, lastChangeIdx = -1;
+  let prevLoc = -1, prevBytes = -1, prevIid = -1;
+  let lastRefEntry = null, firstAfterEntry = null;
+  for (let i = 0; i < DATA.snapshots.length; i++) {
+    let found = null;
+    for (const row of DATA.snapshots[i].files) {
+      if (row[0] === pid) { found = row; break; }
+    }
+    if (found) {
+      const loc = found[1], bytes = found[2], iid = found.length >= 4 ? found[3] : pid;
+      if (firstIdx < 0) firstIdx = i;
+      if (i <= upToIdx) {
+        if (prevLoc < 0 || loc !== prevLoc || bytes !== prevBytes || iid !== prevIid) {
+          lastChangeIdx = i;
+        }
+        lastPresentBefore = i;
+        lastRefEntry = { idx: i, loc, bytes, iid };
+        prevLoc = loc; prevBytes = bytes; prevIid = iid;
+      } else if (firstPresentAfter < 0) {
+        firstPresentAfter = i;
+        firstAfterEntry = { idx: i, loc, bytes, iid };
+      }
+    } else if (i <= upToIdx) {
+      prevLoc = -1; prevBytes = -1; prevIid = -1;
+    }
+  }
+  return { firstIdx, lastPresentBefore, firstPresentAfter, lastChangeIdx, lastRefEntry, firstAfterEntry };
+}
+
 function renderNodeCard(id) {
-  const n = state.nodeById.get(id);
   const card = document.getElementById("node-card");
-  if (!n) { card.style.display = "none"; return; }
+  const snap = DATA.snapshots[state.idx];
+  const n = state.nodeById.get(id);
+  const isKnownFile = !id.startsWith("dir:") && pathIdMap.has(id);
+  if (!n && !isKnownFile) { card.style.display = "none"; return; }
   card.style.display = "block";
+
   const ncPathEl = document.getElementById("nc-path");
-  const ncLabel = (n.path || n.name) + (n.isDir ? "/" : "");
-  const ncUrl = githubUrlFor(n.path, n.isDir);
+  const snapEl = document.getElementById("nc-snap");
+  const provEl = document.getElementById("nc-prov");
+  const descEl = document.getElementById("nc-desc");
+  const chipsEl = document.getElementById("nc-chips");
+  const depsEl = document.getElementById("nc-deps");
+
+  const isDir = n ? n.isDir : false;
+  const nodePath = n ? n.path : id;
+  const pid = isDir ? -1 : (n ? n.pid : pathIdMap.get(id));
+  const hist = isDir ? null : fileHistoryStats(pid, state.idx);
+  const refEntry = !n && hist ? (hist.lastRefEntry || hist.firstAfterEntry) : null;
+  const refSnap = refEntry ? DATA.snapshots[refEntry.idx] : snap;
+
+  const ncLabel = (nodePath || (n ? n.name : id)) + (isDir ? "/" : "");
+  const ncUrl = githubUrlFor(nodePath, isDir, refSnap ? refSnap.sha : "");
   if (ncUrl) {
-    ncPathEl.innerHTML = `<a href="${escHtml(ncUrl)}" target="_blank" rel="noopener" title="Open on GitHub">${escHtml(ncLabel)} &#8599;</a>`;
+    const title = n ? `Open at ${snap.sha} on GitHub` : `Open last version (${refSnap.label}) on GitHub`;
+    ncPathEl.innerHTML = `<a href="${escHtml(ncUrl)}" target="_blank" rel="noopener" title="${escHtml(title)}">${escHtml(ncLabel)} &#8599;</a>`;
   } else {
     ncPathEl.textContent = ncLabel;
   }
 
-  const descEl = document.getElementById("nc-desc");
-  const chipsEl = document.getElementById("nc-chips");
-  const depsEl = document.getElementById("nc-deps");
-  if (n.isDir) {
+  if (isDir) {
+    snapEl.innerHTML = `<span class="nc-at">@ ${escHtml(snap.label)}</span><span>${escHtml(snap.date.slice(0, 16))}</span>`;
+    provEl.innerHTML = "";
     const childFiles = state.nodes.filter(x => !x.isDir && (!n.path || x.path.startsWith(n.path + "/")));
     descEl.textContent = DIR_DESCS[n.path] || `Directory containing ${childFiles.length} source files (${n.loc.toLocaleString()} LOC) in ${(SUB_META[n.sub] || SUB_META[DEFAULT_SUB]).label}.`;
     chipsEl.innerHTML = "";
@@ -1342,9 +1446,28 @@ function renderNodeCard(id) {
     depsEl.innerHTML = topF.length
       ? `<b>Largest:</b> ` + topF.map(f => `<a data-jump="${escHtml(f.id)}">${escHtml(f.name)}</a> (${fmtNum(f.loc)})`).join(", ")
       : "";
-  } else {
-    const pid = pathIdMap.get(n.path);
-    const info = (DATA.info && pid !== undefined && DATA.info[pid]) ? DATA.info[pid] : ["", [], []];
+  } else if (n) {
+    let badgeHtml = `<span style="color:var(--muted)">unchanged</span>`;
+    if (n.diffKind === "add") {
+      badgeHtml = `<span class="badge add">NEW +${n.loc.toLocaleString()} L</span>`;
+    } else if (n.diffKind === "mod") {
+      badgeHtml = `<span class="badge mod">MOD ${(n.dLoc >= 0 ? "+" : "") + n.dLoc.toLocaleString()} L</span>`;
+    }
+    snapEl.innerHTML = `<span class="nc-at">@ ${escHtml(snap.label)}</span><span>${escHtml(snap.date.slice(0, 16))}</span>${badgeHtml}`;
+
+    const provParts = [];
+    if (hist.firstIdx >= 0) {
+      const fs = DATA.snapshots[hist.firstIdx];
+      provParts.push(`Added <a data-snap="${hist.firstIdx}" title="${escHtml(fs.date + ' — ' + fs.msg)}">${escHtml(fs.label)}</a>`);
+    }
+    if (hist.lastChangeIdx >= 0) {
+      const ls = DATA.snapshots[hist.lastChangeIdx];
+      const msgSnip = ls.msg.length > 52 ? ls.msg.slice(0, 49).trimEnd() + "…" : ls.msg;
+      provParts.push(`Last touched <a data-snap="${hist.lastChangeIdx}" title="${escHtml(ls.date + ' — ' + ls.msg)}">${escHtml(ls.label)}</a>: ${escHtml(msgSnip)}`);
+    }
+    provEl.innerHTML = provParts.join(" &middot; ");
+
+    const info = getFileInfo(n.pid, n.iid);
     descEl.textContent = info[0] || `Source file in ${(SUB_META[n.sub] || SUB_META[DEFAULT_SUB]).label}.`;
     const chips = [
       ...(info[2] || []).map(k => `<span class="nc-chip kern">${escHtml(k)}</span>`),
@@ -1357,24 +1480,53 @@ function renderNodeCard(id) {
     if (outs.length) parts.push(`<span style="color:#fbbf24">Imports (${n.fanOut}):</span> ` + outs.map(p => `<a data-jump="${escHtml(p)}">${escHtml(p.split("/").pop())}</a>`).join(", ") + (n.fanOut > outs.length ? ` +${n.fanOut - outs.length}` : ""));
     if (ins.length) parts.push(`<span style="color:#22d3ee">Used by (${n.fanIn}):</span> ` + ins.map(p => `<a data-jump="${escHtml(p)}">${escHtml(p.split("/").pop())}</a>`).join(", ") + (n.fanIn > ins.length ? ` +${n.fanIn - ins.length}` : ""));
     depsEl.innerHTML = parts.join("<br>");
+  } else {
+    const existedBefore = hist && hist.lastPresentBefore >= 0;
+    const statusBadge = existedBefore
+      ? `<span class="badge del">DELETED</span>`
+      : `<span class="badge mod">NOT YET ADDED</span>`;
+    snapEl.innerHTML = `<span class="nc-at">@ ${escHtml(snap.label)}</span><span>${escHtml(snap.date.slice(0, 16))}</span>${statusBadge}`;
+    if (refEntry) {
+      const rs = DATA.snapshots[refEntry.idx];
+      const verb = existedBefore ? "Last seen at" : "First added at";
+      provEl.innerHTML = `${verb} <a data-snap="${refEntry.idx}" title="${escHtml(rs.date + ' — ' + rs.msg)}">${escHtml(rs.label)}</a> (${refEntry.loc.toLocaleString()} L)`;
+      const info = getFileInfo(pid, refEntry.iid);
+      descEl.textContent = info[0] || "";
+      chipsEl.innerHTML = [
+        ...(info[2] || []).map(k => `<span class="nc-chip kern">${escHtml(k)}</span>`),
+        ...(info[1] || []).map(s => `<span class="nc-chip">${escHtml(s)}</span>`),
+      ].join("");
+    } else {
+      provEl.innerHTML = "";
+      descEl.textContent = "Not present in this snapshot.";
+      chipsEl.innerHTML = "";
+    }
+    depsEl.innerHTML = "";
   }
+
+  provEl.querySelectorAll("[data-snap]").forEach(a => {
+    a.onclick = () => { stopPlay(); buildGraph(Number(a.dataset.snap)); };
+  });
   depsEl.querySelectorAll("[data-jump]").forEach(a => {
     a.onclick = () => {
       const t = state.nodeById.get(a.dataset.jump);
       if (t) {
-        selectNode(t.id);
+        selectNode(t.id, true);
         const k = Math.max(state.transform.k, 1.35);
         d3.select(canvas).transition().duration(350).call(zoom.transform, d3.zoomIdentity.translate(W / 2 - t.x * k, H / 2 - t.y * k).scale(k));
       }
     };
   });
 
+  const locVal = n ? n.loc.toLocaleString() : "0";
+  const fanInVal = n ? n.fanIn : 0;
+  const fanOutVal = n ? n.fanOut : 0;
   document.getElementById("nc-metrics").innerHTML = `
-    <div class="nc-m"><span>LOC</span><b>${n.loc.toLocaleString()}</b></div>
-    <div class="nc-m"><span>Fan-in</span><b style="color:#22d3ee">${n.fanIn}</b></div>
-    <div class="nc-m"><span>Fan-out</span><b style="color:#fbbf24">${n.fanOut}</b></div>`;
+    <div class="nc-m"><span>LOC</span><b>${locVal}</b></div>
+    <div class="nc-m"><span>Fan-in</span><b style="color:#22d3ee">${fanInVal}</b></div>
+    <div class="nc-m"><span>Fan-out</span><b style="color:#fbbf24">${fanOutVal}</b></div>`;
 
-  const isFile = !n.isDir, pid = isFile ? pathIdMap.get(n.path) : -1, pfx = n.path ? n.path + "/" : "";
+  const isFile = !isDir, pfx = nodePath ? nodePath + "/" : "";
   const series = DATA.snapshots.map((snap, i) => {
     let loc = 0, present = false;
     if (isFile) {
@@ -1508,11 +1660,14 @@ function renderAsideList() {
   }
   el.querySelectorAll("[data-id]").forEach(r => {
     r.onclick = () => {
-      const n = state.nodeById.get(r.dataset.id);
+      const id = r.dataset.id;
+      const n = state.nodeById.get(id);
       if (n) {
-        selectNode(n.id);
+        selectNode(n.id, true);
         const k = Math.max(state.transform.k, 1.35);
         d3.select(canvas).transition().duration(380).call(zoom.transform, d3.zoomIdentity.translate(W / 2 - n.x * k, H / 2 - n.y * k).scale(k));
+      } else if (pathIdMap.has(id)) {
+        selectNode(id, true);
       }
     };
   });
