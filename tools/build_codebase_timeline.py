@@ -572,8 +572,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .tl-top { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
   .tl-btn { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 4px 9px; cursor: pointer; font-size: 11.5px; font-weight: 600; }
   .tl-btn:hover { border-color: var(--accent); }
-  .tl-btn.play { background: #1d4ed8; border-color: #2563eb; min-width: 72px; }
-  .tl-btn.play:hover { background: #2563eb; }
   .tl-wrap { height: 78px; }
   #spark { width: 100%; height: 78px; display: block; cursor: pointer; border-radius: 6px; background: #080d18; border: 1px solid var(--border); }
   .tl-hint { font-size: 11px; color: var(--muted); white-space: nowrap; }
@@ -649,19 +647,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <footer>
     <div class="tl-top">
-      <button class="tl-btn play" id="btn-play">&#9654; Play</button>
       <button class="tl-btn" id="btn-prev" title="Previous commit">&#8592;</button>
       <button class="tl-btn" id="btn-next" title="Next commit">&#8594;</button>
       <div class="ctrl-group" id="range-grp" title="Time axis window"></div>
       <div class="ctrl-group" id="scale-grp" title="Timeline X-axis scale">
         <button data-v="time" class="active">By Time</button>
         <button data-v="even">Even</button>
-      </div>
-      <div class="ctrl-group" id="speed-grp" title="Playback speed">
-        <button data-v="0.5">0.5x</button>
-        <button data-v="1" class="active">1x</button>
-        <button data-v="2">2x</button>
-        <button data-v="4">4x</button>
       </div>
       <div class="spacer"></div>
       <span class="tl-hint" id="tl-counter"></span>
@@ -745,10 +736,6 @@ const state = {
   highlightSub: "",
   timeRange: UI.default_range,
   timeScale: "time",
-  playing: false,
-  speed: 1,
-  playTimeMs: 0,
-  lastFrameMs: 0,
   rafId: 0,
   nodes: [],
   onlyChild: new Set(),
@@ -1028,14 +1015,14 @@ function setSubFolders() {
 
 // Keeps each such folder's nodes together, and pushes apart the folders of an area and the areas themselves, so that
 // their outlines do not overlap.
-function pushApart(groups, alpha, grow, pull) {
+function pushApart(groups, alpha, grow, pull, row = 0) {  // row: extra room between groups one above the other
   for (const g of groups) {
     g.x = d3.mean(g.nodes, n => n.x); g.y = d3.mean(g.nodes, n => n.y);
-    g.r = Math.sqrt(d3.sum(g.nodes, n => (n.r + 4) ** 2)) * grow + 6;
+    g.r = Math.sqrt(d3.sum(g.nodes, n => (n.r + 4) ** 2)) * grow + 11;
     g.vx = g.vy = 0;
   }
   for (let i = 0; i < groups.length; i++) for (let j = i + 1; j < groups.length; j++) {
-    const a = groups[i], b = groups[j], dx = b.x - a.x || 0.01, dy = b.y - a.y, d = Math.hypot(dx, dy), gap = a.r + b.r - d;
+    const a = groups[i], b = groups[j], dx = b.x - a.x || 0.01, dy = b.y - a.y, d = Math.hypot(dx, dy), gap = a.r + b.r + row * Math.abs(dy) / d - d;
     if (gap <= 0) continue;
     const k = 0.8 * alpha * gap / d;
     a.vx -= k * dx; a.vy -= k * dy; b.vx += k * dx; b.vy += k * dy;
@@ -1046,8 +1033,14 @@ function pushApart(groups, alpha, grow, pull) {
   }
 }
 
+const nameWidth = g => g.name.length * 6.8 + 10;  // of a folder's name on screen
+
 function folderForce(alpha) {
-  pushApart(state.subFolders, alpha, 1.15, 0.22);
+  for (const g of state.subFolders) {  // a folder narrower than its name is stretched sideways
+    const ns = g.nodes.slice().sort((a, b) => a.x - b.x), gap = nameWidth(g) - (ns[ns.length - 1].x - ns[0].x + 2 * d3.mean(ns, n => n.r) + 10);
+    if (gap > 0) ns.forEach((n, i) => { n.vx += (i / (ns.length - 1 || 1) - 0.5) * gap * 0.9 * alpha; });
+  }
+  pushApart(state.subFolders, alpha, 1.15, 0.22, 22);  // a line for the names
   pushApart(Array.from(d3.group(state.nodes.filter(n => !n.isDir || n.folder), n => n.sub), ([, nodes]) => ({ nodes })), alpha, 1.5, 0.05);
 }
 
@@ -1209,6 +1202,8 @@ function drawGraph() {
     for (const g of state.subFolders) {
       const pts = [];
       for (const n of g.nodes) for (let a = 0; a < 12; a++) pts.push([n.x + (n.r + 5) * Math.cos(a * Math.PI / 6), n.y + (n.r + 5) * Math.sin(a * Math.PI / 6)]);
+      const [x0, x1] = d3.extent(pts, p => p[0]), need = nameWidth(g) / Math.max(0.8, Math.min(1.6, tr.k)), ym = d3.mean(g.nodes, n => n.y);
+      if (x1 - x0 < need) for (const s of [-1, 1]) for (const dy of [-8, 8]) pts.push([(x0 + x1) / 2 + s * need / 2, ym + dy]);
       g.hull = d3.polygonHull(pts);
       const dim = (state.highlightSub && state.highlightSub !== g.sub) || (focus ? focus.sub !== g.sub : selNode && !g.nodes.includes(selNode));
       const on = focus && g.nodes.includes(focus);
@@ -1400,12 +1395,18 @@ function drawGraph() {
       const fs = 11 * invK, h = 12 * invK;
       ctx.font = `italic 800 ${fs}px ${mono}`;
       const w = ctx.measureText(g.name).width;
-      const top = d3.least(g.hull, p => p[1]), bot = d3.greatest(g.hull, p => p[1]);
-      const lef = d3.least(g.hull, p => p[0]), rig = d3.greatest(g.hull, p => p[0]);
-      const a = subGroups.get(g.sub), mid = [a.sumX / a.files, a.sumY / a.files];  // the side away from the area's middle first
-      const at = [[top[0], top[1] - 6 * invK], [bot[0], bot[1] + 7 * invK], [rig[0] + w / 2 + 3 * invK, rig[1]], [lef[0] - w / 2 - 3 * invK, lef[1]]]
-        .sort((p, q) => Math.hypot(q[0] - mid[0], q[1] - mid[1]) - Math.hypot(p[0] - mid[0], p[1] - mid[1]))
-        .find(([x, y]) => free(x, y, w, h));
+      // directly above or below the outline (never beside it): the outer side first, clear of other labels and files
+      const [x0, x1] = d3.extent(g.hull, p => p[0]), a = subGroups.get(g.sub), slack = Math.max(0, (x1 - x0 - w) / 2);
+      const side = d3.mean(g.hull, p => p[1]) < a.sumY / a.files ? -1 : 1, at0 = [];
+      for (const out of [0, 1, 2, 3, 4, 5]) for (const s of [side, -side]) for (const dx of [0, -0.5, 0.5, -1, 1]) {
+        const x = (x0 + x1) / 2 + dx * slack;
+        const edge = s * d3.max([-0.5, -0.25, 0, 0.25, 0.5], f => s * hullEdge(g.hull, x + f * Math.min(w, x1 - x0), s));
+        at0.push([x, edge + s * (7 + 11 * out) * invK, out * 3 + (s === side ? 0 : 1.5) + Math.abs(dx) * 0.4]);
+      }
+      const near = state.nodes.filter(n => n.folder !== g.path && Math.abs(n.x - g.x) < 300 && Math.abs(n.y - g.y) < 300);
+      const at = at0.filter(([x, y]) => free(x, y, w, h))
+        .map(([x, y, c]) => [x, y, c + near.filter(n => Math.abs(n.x - x) < w / 2 + n.r && Math.abs(n.y - y) < h / 2 + n.r).length])
+        .sort((p, q) => p[2] - q[2])[0];
       if (!at) continue;
       take(at[0], at[1], w, h);
       g.label = { x: at[0], y: at[1], w, h };
@@ -1492,6 +1493,18 @@ function hitTest(clientX, clientY) {
     if (d2 <= hitR * hitR && d2 < bestDist) { best = n; bestDist = d2; }
   }
   return best;
+}
+
+// The outline's top (s = -1) or bottom (s = 1) at x.
+function hullEdge(hull, x, s) {
+  let y = null;
+  for (let i = 0; i < hull.length; i++) {
+    const [ax, ay] = hull[i], [bx, by] = hull[(i + 1) % hull.length];
+    if (Math.min(ax, bx) > x || Math.max(ax, bx) < x) continue;
+    const e = ax === bx ? (s < 0 ? Math.min(ay, by) : Math.max(ay, by)) : ay + (by - ay) * (x - ax) / (bx - ax);
+    y = y === null ? e : s < 0 ? Math.min(y, e) : Math.max(y, e);
+  }
+  return y === null ? d3.mean(hull, p => p[1]) : y;
 }
 
 // The folder whose name or outline is at this point.
@@ -1712,7 +1725,7 @@ function renderNodeCard(id) {
   }
 
   provEl.querySelectorAll("[data-snap]").forEach(a => {
-    a.onclick = () => { stopPlay(); buildGraph(Number(a.dataset.snap)); };
+    a.onclick = () => { buildGraph(Number(a.dataset.snap)); };
   });
   depsEl.querySelectorAll("[data-jump]").forEach(a => {
     a.onclick = () => {
@@ -1792,14 +1805,8 @@ function updateUI() {
 
   const activeSubs = new Set(d.files.map(f => f.sub));
   const leg = document.getElementById("legend");
-  if (state.color === "sub") {
-    leg.innerHTML = SPARK_KEYS.filter(k => activeSubs.has(k)).map(k =>
-      `<span class="legend-item ${state.highlightSub && state.highlightSub !== k ? "dim" : ""}" data-sub="${k}"><span class="swatch" style="background:${SUB_META[k].color}"></span>${SUB_META[k].label}</span>`
-    ).join("");
-    leg.querySelectorAll("[data-sub]").forEach(el => {
-      el.onclick = () => { state.highlightSub = state.highlightSub === el.dataset.sub ? "" : el.dataset.sub; updateUI(); drawGraph(); };
-    });
-  } else if (state.color === "diff") {
+  leg.style.display = state.color === "sub" ? "none" : "";  // the areas are named on the graph and in Clusters
+  if (state.color === "diff") {
     leg.innerHTML = `
       <span class="legend-item"><span class="swatch" style="background:#34d399"></span>Added</span>
       <span class="legend-item"><span class="swatch" style="background:#fbbf24"></span>Grown</span>
@@ -1862,7 +1869,7 @@ function renderAsideList() {
         <span class="change-delta ${cls}">${dStr}</span>
       </div>`;
     }).join("");
-    el.querySelectorAll("[data-idx]").forEach(r => { r.onclick = () => { stopPlay(); buildGraph(Number(r.dataset.idx)); }; });
+    el.querySelectorAll("[data-idx]").forEach(r => { r.onclick = () => { buildGraph(Number(r.dataset.idx)); }; });
     return;
   }
   el.querySelectorAll("[data-id]").forEach(r => {
@@ -1965,9 +1972,7 @@ function drawSpark() {
       .text(d => DATA.snapshots[d.i].label.slice(0, 10));
   }
 
-  const headX = (state.playing && state.timeScale === "time")
-    ? sparkXScale(new Date(state.playTimeMs))
-    : xOf(sparkRows[state.idx]);
+  const headX = xOf(sparkRows[state.idx]);
   s.append("line").attr("x1", headX).attr("x2", headX).attr("y1", 2).attr("y2", sh - padBot)
     .attr("stroke", "#60a5fa").attr("stroke-width", 2);
 }
@@ -1991,59 +1996,9 @@ function scrubAt(clientX) {
   }
   if (best !== state.idx) buildGraph(best);
 }
-sparkEl.addEventListener("mousedown", e => { stopPlay(); scrubbing = true; scrubAt(e.clientX); });
+sparkEl.addEventListener("mousedown", e => { scrubbing = true; scrubAt(e.clientX); });
 window.addEventListener("mousemove", e => { if (scrubbing) scrubAt(e.clientX); });
 window.addEventListener("mouseup", () => { scrubbing = false; });
-
-let playRaf = 0;
-function startPlay() {
-  const [t0, t1] = currentTimeDomain();
-  if (state.timeScale === "time") {
-    const curTs = sparkRows[state.idx].ts;
-    state.playTimeMs = (curTs >= t1 - 60e3 || curTs < t0) ? t0 : curTs;
-  } else if (state.idx >= sparkRows.length - 1) {
-    buildGraph(0);
-  }
-  state.playing = true;
-  state.lastFrameMs = performance.now();
-  document.getElementById("btn-play").innerHTML = "&#9646;&#9646; Pause";
-  const tickPlay = now => {
-    if (!state.playing) return;
-    const dtSec = Math.min(0.1, (now - state.lastFrameMs) / 1000);
-    state.lastFrameMs = now;
-    if (state.timeScale === "time") {
-      const [a, b] = currentTimeDomain();
-      state.playTimeMs += ((b - a) / 16) * state.speed * dtSec;
-      let targetIdx = 0;
-      for (let i = 0; i < sparkRows.length; i++) {
-        if (sparkRows[i].ts <= state.playTimeMs) targetIdx = i;
-        else break;
-      }
-      if (targetIdx !== state.idx) buildGraph(targetIdx);
-      else drawSpark();
-      if (state.playTimeMs >= b) {
-        buildGraph(sparkRows.length - 1);
-        stopPlay();
-        return;
-      }
-    } else {
-      state.playTimeMs += dtSec * state.speed;
-      if (state.playTimeMs >= 0.65) {
-        state.playTimeMs = 0;
-        if (state.idx >= sparkRows.length - 1) { stopPlay(); return; }
-        buildGraph(state.idx + 1);
-      }
-    }
-    playRaf = requestAnimationFrame(tickPlay);
-  };
-  playRaf = requestAnimationFrame(tickPlay);
-}
-function stopPlay() {
-  state.playing = false;
-  cancelAnimationFrame(playRaf);
-  document.getElementById("btn-play").innerHTML = "&#9654; Play";
-  drawSpark();
-}
 
 function bindGroup(id, fn) {
   document.getElementById(id).querySelectorAll("button").forEach(b => {
@@ -2071,7 +2026,6 @@ bindGroup("range-grp", v => {
   if (state.selectedId) renderNodeCard(state.selectedId);
 });
 bindGroup("scale-grp", v => { state.timeScale = v; drawSpark(); if (state.selectedId) renderNodeCard(state.selectedId); });
-bindGroup("speed-grp", v => { state.speed = Number(v); });
 
 document.getElementById("btn-hulls").onclick = e => { state.showHulls = !state.showHulls; e.target.classList.toggle("active", state.showHulls); drawGraph(); };
 document.getElementById("btn-labels").onclick = e => { state.showLabels = !state.showLabels; e.target.classList.toggle("active", state.showLabels); drawGraph(); };
@@ -2081,9 +2035,8 @@ quietBtn.textContent = `${UI.subsystems.filter(s => s.hide_links).map(s => s.lab
 quietBtn.onclick = () => { state.showQuiet = !state.showQuiet; quietBtn.classList.toggle("active", state.showQuiet); setImportLinks(); applyForces(false); updateUI(); };
 document.getElementById("btn-fit").onclick = () => fitView(false);
 document.getElementById("btn-reheat").onclick = () => { sim.alpha(0.65).restart(); };
-document.getElementById("btn-play").onclick = () => state.playing ? stopPlay() : startPlay();
-document.getElementById("btn-prev").onclick = () => { stopPlay(); buildGraph(state.idx - 1); };
-document.getElementById("btn-next").onclick = () => { stopPlay(); buildGraph(state.idx + 1); };
+document.getElementById("btn-prev").onclick = () => { buildGraph(state.idx - 1); };
+document.getElementById("btn-next").onclick = () => { buildGraph(state.idx + 1); };
 
 document.querySelectorAll(".aside-tabs button").forEach(b => {
   b.onclick = () => {
@@ -2104,9 +2057,8 @@ baseSel.onchange = () => { state.base = baseSel.value; buildGraph(state.idx, fal
 
 window.addEventListener("keydown", e => {
   if (document.activeElement.tagName === "INPUT") return;
-  if (e.key === "ArrowLeft") { stopPlay(); buildGraph(state.idx - 1); }
-  else if (e.key === "ArrowRight") { stopPlay(); buildGraph(state.idx + 1); }
-  else if (e.key === " ") { e.preventDefault(); state.playing ? stopPlay() : startPlay(); }
+  if (e.key === "ArrowLeft") { buildGraph(state.idx - 1); }
+  else if (e.key === "ArrowRight") { buildGraph(state.idx + 1); }
   else if (e.key === "Escape") { state.highlightSub = ""; selectNode(""); fitView(false); updateUI(); }
 });
 window.addEventListener("resize", resizeCanvas);
