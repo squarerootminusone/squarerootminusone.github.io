@@ -602,6 +602,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <button class="tog-btn active" id="btn-hulls" title="Cluster convex hulls">Hulls</button>
     <button class="tog-btn active" id="btn-labels" title="Node labels">Labels</button>
+    <button class="tog-btn" id="btn-quiet" title="The import lines from and to these files. Click a file to see its own.">lines</button>
     <select id="base-sel" title="Diff baseline"><option value="prev">vs prev</option></select>
     <div class="spacer"></div>
     <input id="search" type="text" placeholder="Filter file or folder..." />
@@ -712,6 +713,7 @@ function subsystem(path) {
   return DEFAULT_SUB;
 }
 
+const QUIET = new Set(UI.subsystems.filter(s => s.hide_links).map(s => s.key));  // areas whose import lines start hidden
 const SCOPE_MAP = new Map(UI.scopes.map(s => [s.v, s]));
 const RANGE_MAP = new Map(UI.time_ranges.map(r => [r.v, r]));
 
@@ -732,6 +734,7 @@ const state = {
   base: "prev",
   edgeMode: "both",
   importsTo: UI.imports_to,
+  showQuiet: false,  // the import lines of areas with "hide_links"
   scope: UI.scopes[0].v,
   color: "sub",
   showHulls: true,
@@ -752,6 +755,7 @@ const state = {
   subFolders: [],
   treeLinks: [],
   impLinks: [],   // the import lines drawn (to files, or to the folders they enter)
+  allLinks: [],   // those and the hidden ones
   fileLinks: [],  // every import, file to file
   nodeById: new Map(),
   posCache: new Map(),
@@ -1013,6 +1017,8 @@ function setSubFolders() {
   for (const n of state.nodes) {
     const home = up(n.path + (n.isDir ? "/" : "")).find(p => dirs.get(p) && dirs.get(p).subs.size === 1 && dirs.get(p).files <= 0.8 * area.get([...dirs.get(p).subs][0]));
     n.folder = home || "";
+    const own = n.isDir && dirs.get(n.path);
+    n.partial = Boolean(own) && own.subs.size === 1 && own.files < area.get([...own.subs][0]);  // a folder inside an area
     if (!home) continue;
     if (!by.has(home)) by.set(home, { path: home, name: home.split("/").pop() + "/", sub: [...dirs.get(home).subs][0], nodes: [] });
     by.get(home).nodes.push(n);
@@ -1065,10 +1071,11 @@ function setImportLinks() {
     if (to !== l.target) state.nodeById.get(to).inSet.add(l.source);
     const key = l.source + "\n" + to, had = by.get(key);
     if (had) had.n++;
-    else by.set(key, { source: l.source, target: to, kind: "imp", cross: sn.sub !== tn.sub, n: 1 });
+    else by.set(key, { source: sn, target: state.nodeById.get(to), kind: "imp", cross: sn.sub !== tn.sub, n: 1, quiet: sn.sub !== tn.sub && (QUIET.has(sn.sub) || QUIET.has(tn.sub)) });
   }
   for (const n of state.nodes) if (n.isDir && n.depth) n.r = n.r0 + (n.inSet.size ? 1.1 * Math.log2(1 + n.inSet.size) : 0);
-  state.impLinks = Array.from(by.values());
+  state.allLinks = Array.from(by.values());
+  state.impLinks = state.allLinks.filter(l => state.showQuiet || !l.quiet);
 }
 
 function applyForces(coldStart = false) {
@@ -1142,7 +1149,7 @@ function isNodeHighlighted(n, selNode, q) {
       if (n.isDir && selNode.path.startsWith(n.path + "/")) return true;
       return false;
     } else {
-      return n.path === selNode.path || n.path.startsWith(selNode.path + "/") || Boolean(selNode.inSet && selNode.inSet.has(n.id));
+      return n.path === selNode.path || n.path.startsWith(selNode.path + "/") || (!selNode.partial && selNode.inSet.has(n.id));
     }
   }
   return true;
@@ -1159,6 +1166,9 @@ function drawGraph() {
   const q = state.search.trim().toLowerCase();
   const selNode = state.selectedId ? state.nodeById.get(state.selectedId) : null;
   const hasFilter = Boolean(q || state.highlightSub || selNode);
+  // a selected folder inside an area is at full brightness, the rest of its area dimmer, everything else dark
+  const focus = selNode && selNode.partial && !q && !state.highlightSub ? selNode : null;
+  const inFocus = n => n.path === focus.path || n.path.startsWith(focus.path + "/");
   const hasBase = baseIdx(state.idx) >= 0;
 
   const subGroups = new Map();
@@ -1177,7 +1187,7 @@ function drawGraph() {
       const hull = d3.polygonHull(g.pts);
       if (!hull) continue;
       const col = (SUB_META[sub] || SUB_META[DEFAULT_SUB]).color;
-      const dim = state.highlightSub && state.highlightSub !== sub;
+      const dim = (state.highlightSub && state.highlightSub !== sub) || (focus && focus.sub !== sub);
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(hull[0][0], hull[0][1]);
@@ -1200,17 +1210,18 @@ function drawGraph() {
       const pts = [];
       for (const n of g.nodes) for (let a = 0; a < 12; a++) pts.push([n.x + (n.r + 5) * Math.cos(a * Math.PI / 6), n.y + (n.r + 5) * Math.sin(a * Math.PI / 6)]);
       g.hull = d3.polygonHull(pts);
-      const dim = (state.highlightSub && state.highlightSub !== g.sub) || (selNode && !g.nodes.includes(selNode));
+      const dim = (state.highlightSub && state.highlightSub !== g.sub) || (focus ? focus.sub !== g.sub : selNode && !g.nodes.includes(selNode));
+      const on = focus && g.nodes.includes(focus);
       ctx.save();
       ctx.beginPath();
       g.hull.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
       ctx.closePath();
       ctx.lineJoin = "round";
       ctx.fillStyle = ctx.strokeStyle = (SUB_META[g.sub] || SUB_META[DEFAULT_SUB]).color;
-      ctx.globalAlpha = dim ? 0.02 : 0.07;
+      ctx.globalAlpha = dim ? 0.02 : on ? 0.16 : focus ? 0.04 : 0.07;
       ctx.fill();
-      ctx.lineWidth = 0.9 / tr.k;
-      ctx.globalAlpha = dim ? 0.08 : 0.3;
+      ctx.lineWidth = (on ? 1.6 : 0.9) / tr.k;
+      ctx.globalAlpha = dim ? 0.08 : on ? 0.9 : focus ? 0.2 : 0.3;
       ctx.stroke();
       ctx.restore();
     }
@@ -1228,7 +1239,8 @@ function drawGraph() {
       ctx.lineTo(t.x, t.y);
       ctx.strokeStyle = col;
       ctx.lineWidth = (t.isDir ? 1.35 : 0.8) / Math.sqrt(Math.max(0.4, tr.k));
-      ctx.globalAlpha = hi ? (t.isDir ? 0.42 : 0.22) : 0.035;
+      const mid = !hi && focus && s.sub === focus.sub && t.sub === focus.sub;
+      ctx.globalAlpha = hi ? (t.isDir ? 0.42 : 0.22) : mid ? 0.12 : 0.035;
       ctx.stroke();
     }
     ctx.restore();
@@ -1236,16 +1248,16 @@ function drawGraph() {
 
   if (state.edgeMode !== "tree") {
     ctx.save();
-    // a selected file shows its exact imports, file to file, over the folder lines
-    const exact = state.importsTo === "folders" && selNode && !selNode.isDir
-      ? state.fileLinks.filter(l => l.source === selNode.id || l.target === selNode.id)
-        .map(l => ({ source: state.nodeById.get(l.source), target: state.nodeById.get(l.target), cross: false, n: 1 })) : null;
-    for (const l of exact ? state.impLinks.filter(l => l.source !== selNode && l.target !== selNode).concat(exact) : state.impLinks) {
+    // a selected file shows its exact imports, file to file, over the folder lines; hidden lines of a selected node show
+    const own = !selNode ? [] : selNode.isDir ? state.allLinks.filter(l => l.target === selNode)
+      : state.fileLinks.filter(l => l.source === selNode.id || l.target === selNode.id)
+        .map(l => ({ source: state.nodeById.get(l.source), target: state.nodeById.get(l.target), cross: false, n: 1 }));
+    for (const l of state.impLinks.filter(l => l.source !== selNode && l.target !== selNode).concat(own)) {
       const s = l.source, t = l.target;
       if (typeof s !== "object" || typeof t !== "object") continue;
       const isSelOut = selNode && s.id === selNode.id;
       const isSelIn = selNode && t.id === selNode.id;
-      const hi = selNode ? (isSelOut || isSelIn) : (!hasFilter || (isNodeHighlighted(s, selNode, q) && isNodeHighlighted(t, selNode, q)));
+      const hi = focus ? isSelIn || (inFocus(s) && inFocus(t)) : selNode ? (isSelOut || isSelIn) : (!hasFilter || (isNodeHighlighted(s, selNode, q) && isNodeHighlighted(t, selNode, q)));
       ctx.beginPath();
       const mx = (s.x + t.x) / 2 - (t.y - s.y) * 0.12;
       const my = (s.y + t.y) / 2 + (t.x - s.x) * 0.12;
@@ -1255,7 +1267,7 @@ function drawGraph() {
       else if (isSelIn) { ctx.strokeStyle = "#22d3ee"; ctx.globalAlpha = 0.85; ctx.lineWidth = 1.6 / Math.sqrt(Math.max(0.5, tr.k)); }
       else {
         ctx.strokeStyle = l.cross ? "#f472b6" : (SUB_META[s.sub] || SUB_META[DEFAULT_SUB]).color;
-        ctx.globalAlpha = hi ? (state.edgeMode === "imports" ? 0.34 : (l.cross ? 0.24 : 0.13)) : 0.02;
+        ctx.globalAlpha = hi ? (focus ? 0.5 : state.edgeMode === "imports" ? 0.34 : (l.cross ? 0.24 : 0.13)) : 0.02;
         ctx.lineWidth = (l.cross ? 1.05 : 0.7) * (1 + 0.45 * Math.log2(l.n)) / Math.sqrt(Math.max(0.4, tr.k));
       }
       ctx.stroke();
@@ -1299,7 +1311,7 @@ function drawGraph() {
     const hi = isNodeHighlighted(n, selNode, q);
     const col = nodeFill(n);
     ctx.save();
-    ctx.globalAlpha = hi ? 1.0 : 0.11;
+    ctx.globalAlpha = hi ? 1.0 : focus && n.sub === focus.sub ? 0.38 : 0.11;
     if (n.isDir) {
       ctx.beginPath();
       ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
@@ -1381,7 +1393,9 @@ function drawGraph() {
     }
 
     if (outlines) for (const g of state.subFolders) {
-      const dim = (state.highlightSub && state.highlightSub !== g.sub) || Boolean(q) || (selNode && !g.nodes.includes(selNode));
+      const on = !selNode || g.nodes.includes(selNode);
+      const dim = (state.highlightSub && state.highlightSub !== g.sub) || Boolean(q) || !(on || (focus && focus.sub === g.sub));
+      g.label = null;
       if (dim) continue;
       const fs = 11 * invK, h = 12 * invK;
       ctx.font = `italic 800 ${fs}px ${mono}`;
@@ -1394,6 +1408,8 @@ function drawGraph() {
         .find(([x, y]) => free(x, y, w, h));
       if (!at) continue;
       take(at[0], at[1], w, h);
+      g.label = { x: at[0], y: at[1], w, h };
+      ctx.globalAlpha = on ? 1 : 0.5;
       ctx.lineWidth = 3 * invK;
       ctx.strokeStyle = "rgba(5,7,12,0.85)";
       const col = d3.hsl((SUB_META[g.sub] || SUB_META[DEFAULT_SUB]).color);
@@ -1401,6 +1417,7 @@ function drawGraph() {
       ctx.fillStyle = col.formatHex();
       ctx.strokeText(g.name, at[0], at[1]);
       ctx.fillText(g.name, at[0], at[1]);
+      ctx.globalAlpha = 1;
     }
 
     const named = [];
@@ -1412,7 +1429,7 @@ function drawGraph() {
       const forceShow = must || (n.isDir && (n.depth === 0 || n.inSet.size >= 10));
       if (!forceShow && !n.isDir && screenR < 11) continue;
       if (!forceShow && n.isDir && tr.k < 1.15) continue;
-      if (n.isDir && n.path === n.folder && !must && outlines) continue;  // named on its outline
+      if (n.isDir && n.path === n.folder && n !== state.hovered && !q && outlines) continue;  // named on its outline
       named.push({ n, must, screenR });
     }
     named.sort((a, b) => b.must - a.must || b.n.isDir - a.n.isDir || b.n.r - a.n.r);
@@ -1433,7 +1450,7 @@ function drawGraph() {
 
     for (const a of areas) {
       const dim = (state.highlightSub && state.highlightSub !== a.sub) || Boolean(q) || Boolean(selNode);
-      ctx.globalAlpha = dim ? 0.25 : 0.95;
+      ctx.globalAlpha = focus && focus.sub === a.sub ? 0.7 : dim ? 0.25 : 0.95;
       ctx.fillStyle = "rgba(8,12,22,0.82)";
       ctx.strokeStyle = a.meta.color;
       ctx.lineWidth = 1.2 * invK;
@@ -1477,6 +1494,16 @@ function hitTest(clientX, clientY) {
   return best;
 }
 
+// The folder whose name or outline is at this point.
+function folderAt(clientX, clientY) {
+  if (!state.showHulls || state.color !== "sub") return null;
+  const rect = canvas.getBoundingClientRect();
+  const [x, y] = state.transform.invert([clientX - rect.left, clientY - rect.top]);
+  const g = state.subFolders.find(({ label: b }) => state.showLabels && b && Math.abs(x - b.x) * 2 <= b.w && Math.abs(y - b.y) * 2 <= b.h)
+    || state.subFolders.find(g => g.hull && d3.polygonContains(g.hull, [x, y]));
+  return g ? state.nodeById.get("dir:" + g.path) || null : null;
+}
+
 function githubUrlFor(path, isDir = false, refOverride = "") {
   if (!UI.github_url) return "";
   const snap = DATA.snapshots[state.idx];
@@ -1489,7 +1516,7 @@ function githubUrlFor(path, isDir = false, refOverride = "") {
 canvas.addEventListener("mousemove", e => {
   const hit = hitTest(e.clientX, e.clientY);
   if (hit !== state.hovered) { state.hovered = hit; drawGraph(); }
-  canvas.style.cursor = hit ? "pointer" : "grab";
+  canvas.style.cursor = hit || folderAt(e.clientX, e.clientY) ? "pointer" : "grab";
   if (!hit) { tooltip.style("display", "none"); return; }
   const d = state.currentDiff;
   const pct = d.totalLoc ? (100 * hit.loc / d.totalLoc).toFixed(2) : "0";
@@ -1530,7 +1557,7 @@ canvas.addEventListener("click", e => {
     downXY = null;
     if (dist > 6) return;
   }
-  const hit = hitTest(e.clientX, e.clientY);
+  const hit = hitTest(e.clientX, e.clientY) || folderAt(e.clientX, e.clientY);
   if (hit) {
     if ((e.metaKey || e.ctrlKey) && UI.github_url) {
       selectNode(hit.id, true);
@@ -2048,6 +2075,10 @@ bindGroup("speed-grp", v => { state.speed = Number(v); });
 
 document.getElementById("btn-hulls").onclick = e => { state.showHulls = !state.showHulls; e.target.classList.toggle("active", state.showHulls); drawGraph(); };
 document.getElementById("btn-labels").onclick = e => { state.showLabels = !state.showLabels; e.target.classList.toggle("active", state.showLabels); drawGraph(); };
+const quietBtn = document.getElementById("btn-quiet");
+quietBtn.style.display = QUIET.size ? "" : "none";
+quietBtn.textContent = `${UI.subsystems.filter(s => s.hide_links).map(s => s.label).join(", ")}: lines`;
+quietBtn.onclick = () => { state.showQuiet = !state.showQuiet; quietBtn.classList.toggle("active", state.showQuiet); setImportLinks(); applyForces(false); updateUI(); };
 document.getElementById("btn-fit").onclick = () => fitView(false);
 document.getElementById("btn-reheat").onclick = () => { sim.alpha(0.65).restart(); };
 document.getElementById("btn-play").onclick = () => state.playing ? stopPlay() : startPlay();
