@@ -449,6 +449,7 @@ def collect_data(repo, cfg, first_parent=0, all_dirs=False):
         "base_choices": cfg.get("base_choices", []),
         "dir_descs": cfg.get("dir_descs", {}),
         "hud_metric": cfg.get("hud_metric", None),
+        "imports_to": cfg.get("imports_to", "files"),  # an import from another folder is drawn to: "files" | "folders"
         "del_dot_thresh": cfg.get("del_dot_thresh", -300),
     }
     return {"repo": ui["repo"], "ui": ui, "paths": paths, "info": info_pool, "snapshots": snapshots}
@@ -588,6 +589,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button data-v="tree">Tree</button>
       <button data-v="imports">Imports</button>
     </div>
+    <div class="ctrl-group" id="door-grp" title="Draw an import from another folder to that folder, or to the file itself. Click a node for its exact files.">
+      <button data-v="folders">To folders</button>
+      <button data-v="files">To files</button>
+    </div>
     <div class="ctrl-group" id="scope-grp" title="Code scope"></div>
     <div class="ctrl-group" id="color-grp" title="Node color">
       <button data-v="sub" class="active">Cluster</button>
@@ -723,6 +728,7 @@ const state = {
   idx: DATA.snapshots.length - 1,
   base: "prev",
   edgeMode: "both",
+  importsTo: UI.imports_to,
   scope: UI.scopes[0].v,
   color: "sub",
   showHulls: true,
@@ -739,8 +745,10 @@ const state = {
   lastFrameMs: 0,
   rafId: 0,
   nodes: [],
+  onlyChild: new Set(),
   treeLinks: [],
-  impLinks: [],
+  impLinks: [],   // the import lines drawn (to files, or to the folders they enter)
+  fileLinks: [],  // every import, file to file
   nodeById: new Map(),
   posCache: new Map(),
   ghosts: [],
@@ -936,7 +944,7 @@ function buildGraph(idx, animateDelta = true) {
     }
   }
 
-  const impLinks = [];
+  const fileLinks = [];
   const hm = UI.hud_metric;
   const hmTargets = hm && hm.targets ? new Set(hm.targets) : null;
   let hudVal = 0;
@@ -951,16 +959,24 @@ function buildGraph(idx, animateDelta = true) {
       if (hm.kind === "cross" && sn.sub === hm.src_sub && tn.sub === hm.dst_sub) hudVal++;
       if (hm.kind === "targets" && hmTargets && hmTargets.has(tp)) hudVal++;
     }
-    impLinks.push({ source: sp, target: tp, kind: "imp", cross: sn.sub !== tn.sub });
+    fileLinks.push({ source: sp, target: tp });
   }
-  diff.importCount = impLinks.length;
+  diff.importCount = fileLinks.length;
   diff.hudVal = hudVal;
 
   const nodes = Array.from(nodeMap.values());
   state.nodes = nodes;
   state.treeLinks = treeLinks;
-  state.impLinks = impLinks;
+  state.fileLinks = fileLinks;
   state.nodeById = nodeMap;
+  const kids = new Map();
+  for (const n of nodes) {
+    if (!n.path) continue;
+    const up = n.path.includes("/") ? n.path.slice(0, n.path.lastIndexOf("/")) : "";
+    kids.set(up, (kids.get(up) || []).concat(n));
+  }
+  state.onlyChild = new Set(Array.from(kids).filter(([, c]) => c.length === 1 && c[0].isDir).map(([p]) => p));
+  setImportLinks();
 
   if (state.selectedId && state.selectedId.startsWith("dir:") && !nodeMap.has(state.selectedId)) {
     state.selectedId = "";
@@ -972,6 +988,32 @@ function buildGraph(idx, animateDelta = true) {
   drawSpark();
   if (state.selectedId) renderNodeCard(state.selectedId);
   if (state.ghosts.length || state.pulses.length) kickFxLoop();
+}
+
+// Where an import from file src to file dst is drawn: dst itself in src's own folder or one around it, else the first
+// folder on the way to dst that src is not in (as a TypeScript index file). A folder holding just one folder is skipped.
+function importDoor(src, dst) {
+  const a = src.split("/"), b = dst.split("/");
+  let k = 0;
+  while (k < a.length - 1 && k < b.length - 1 && a[k] === b[k]) k++;
+  if (k === b.length - 1) return dst;
+  while (k < b.length - 2 && state.onlyChild.has(b.slice(0, k + 1).join("/"))) k++;
+  return "dir:" + b.slice(0, k + 1).join("/");
+}
+
+function setImportLinks() {
+  const by = new Map();
+  for (const n of state.nodes) if (n.isDir) { n.inSet = new Set(); n.r0 = n.r0 || n.r; }
+  for (const l of state.fileLinks) {
+    const sn = state.nodeById.get(l.source), tn = state.nodeById.get(l.target);
+    const to = state.importsTo === "folders" ? importDoor(l.source, l.target) : l.target;
+    if (to !== l.target) state.nodeById.get(to).inSet.add(l.source);
+    const key = l.source + "\n" + to, had = by.get(key);
+    if (had) had.n++;
+    else by.set(key, { source: l.source, target: to, kind: "imp", cross: sn.sub !== tn.sub, n: 1 });
+  }
+  for (const n of state.nodes) if (n.isDir && n.depth) n.r = n.r0 + (n.inSet.size ? 1.1 * Math.log2(1 + n.inSet.size) : 0);
+  state.impLinks = Array.from(by.values());
 }
 
 function applyForces(coldStart = false) {
@@ -1044,7 +1086,7 @@ function isNodeHighlighted(n, selNode, q) {
       if (n.isDir && selNode.path.startsWith(n.path + "/")) return true;
       return false;
     } else {
-      return n.path === selNode.path || n.path.startsWith(selNode.path + "/");
+      return n.path === selNode.path || n.path.startsWith(selNode.path + "/") || Boolean(selNode.inSet && selNode.inSet.has(n.id));
     }
   }
   return true;
@@ -1120,7 +1162,11 @@ function drawGraph() {
 
   if (state.edgeMode !== "tree") {
     ctx.save();
-    for (const l of state.impLinks) {
+    // a selected file shows its exact imports, file to file, over the folder lines
+    const exact = state.importsTo === "folders" && selNode && !selNode.isDir
+      ? state.fileLinks.filter(l => l.source === selNode.id || l.target === selNode.id)
+        .map(l => ({ source: state.nodeById.get(l.source), target: state.nodeById.get(l.target), cross: false, n: 1 })) : null;
+    for (const l of exact ? state.impLinks.filter(l => l.source !== selNode && l.target !== selNode).concat(exact) : state.impLinks) {
       const s = l.source, t = l.target;
       if (typeof s !== "object" || typeof t !== "object") continue;
       const isSelOut = selNode && s.id === selNode.id;
@@ -1136,7 +1182,7 @@ function drawGraph() {
       else {
         ctx.strokeStyle = l.cross ? "#f472b6" : (SUB_META[s.sub] || SUB_META[DEFAULT_SUB]).color;
         ctx.globalAlpha = hi ? (state.edgeMode === "imports" ? 0.34 : (l.cross ? 0.24 : 0.13)) : 0.02;
-        ctx.lineWidth = (l.cross ? 1.05 : 0.7) / Math.sqrt(Math.max(0.4, tr.k));
+        ctx.lineWidth = (l.cross ? 1.05 : 0.7) * (1 + 0.45 * Math.log2(l.n)) / Math.sqrt(Math.max(0.4, tr.k));
       }
       ctx.stroke();
     }
@@ -1231,7 +1277,7 @@ function drawGraph() {
       const hi = isNodeHighlighted(n, selNode, q);
       if (!hi && hasFilter) continue;
       const screenR = n.r * tr.k;
-      const forceShow = n === state.hovered || n === selNode || (q && hi) || (n.isDir && n.depth === 0);
+      const forceShow = n === state.hovered || n === selNode || (q && hi) || (n.isDir && (n.depth === 0 || n.inSet.size >= 10));
       if (!forceShow && !n.isDir && screenR < 11) continue;
       if (!forceShow && n.isDir && tr.k < 1.15) continue;
       const fs = (n.isDir ? Math.max(9.5, Math.min(12, 11 - n.depth * 0.4)) : Math.max(8.5, Math.min(12, screenR * 0.62))) * invK;
@@ -1522,7 +1568,7 @@ function renderNodeCard(id) {
   });
 
   const locVal = n ? n.loc.toLocaleString() : "0";
-  const fanInVal = n ? n.fanIn : 0;
+  const fanInVal = n ? (n.isDir ? n.inSet.size : n.fanIn) : 0;
   const fanOutVal = n ? n.fanOut : 0;
   document.getElementById("nc-metrics").innerHTML = `
     <div class="nc-m"><span>LOC</span><b>${locVal}</b></div>
@@ -1582,7 +1628,7 @@ function updateUI() {
   document.getElementById("hud").innerHTML = `
     <div class="pill"><span class="k">Files</span><span class="v">${d.files.length}</span><span class="d"><span class="pos">+${d.added}</span> / <span class="neg">-${d.removed}</span></span></div>
     <div class="pill"><span class="k">Lines of Code</span><span class="v">${d.totalLoc.toLocaleString()}</span><span class="d ${dlCls}">${bi >= 0 ? (d.deltaLoc >= 0 ? "+" : "") + fmtNum(d.deltaLoc) + " " + baseTag : "initial"}</span></div>
-    <div class="pill"><span class="k">Imports</span><span class="v">${d.importCount}</span>${hmSub}</div>`;
+    <div class="pill"><span class="k">Imports</span><span class="v">${d.importCount}</span>${state.importsTo === "folders" ? `<span class="d">${state.impLinks.length} lines</span>` : ""}${hmSub}</div>`;
   document.getElementById("diff-summary").innerHTML =
     `<span class="pos">+${d.added} added</span><span class="mod">~${d.modified} changed</span><span class="neg">-${d.removed} deleted</span>`;
 
@@ -1852,6 +1898,8 @@ function bindGroup(id, fn) {
 }
 
 bindGroup("edge-grp", v => { state.edgeMode = v; applyForces(false); });
+bindGroup("door-grp", v => { state.importsTo = v; setImportLinks(); applyForces(false); updateUI(); });
+document.querySelector(`#door-grp [data-v="${UI.imports_to}"]`).classList.add("active");
 bindGroup("scope-grp", v => { state.scope = v; computeSpark(); buildGraph(state.idx, false); });
 bindGroup("color-grp", v => { state.color = v; updateUI(); drawGraph(); });
 bindGroup("range-grp", v => {
