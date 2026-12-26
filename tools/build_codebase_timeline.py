@@ -217,6 +217,8 @@ def resolve_milestones(repo, cfg, first_parent=0):
             add(label, ref)
         auto_since = cfg.get("auto_since", "")
         head_sha = git(repo, "rev-parse", "HEAD").strip()
+        br = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        head_label = "main" if br in ("main", "HEAD") else f"HEAD ({br})"
         if auto_since:
             r_since = subprocess.run(["git", "rev-parse", "--verify", f"{auto_since}^{{commit}}"],
                                      cwd=repo, capture_output=True, text=True)
@@ -226,11 +228,10 @@ def resolve_milestones(repo, cfg, first_parent=0):
                 if auto_paths:
                     cmd += ["--", *auto_paths]
                 for sha in reversed(git(repo, *cmd).splitlines()):
-                    lbl = tag_map.get(sha, "main" if sha == head_sha else sha[:7])
+                    lbl = tag_map.get(sha, head_label if sha == head_sha else sha[:7])
                     add(lbl, sha)
         if head_sha not in seen:
-            br = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
-            add("main" if br in ("main", "HEAD") else f"HEAD ({br})", head_sha)
+            add(head_label, head_sha)
         items.sort(key=lambda x: x[0])
     return items
 
@@ -449,7 +450,7 @@ def collect_data(repo, cfg, first_parent=0, all_dirs=False):
         "base_choices": cfg.get("base_choices", []),
         "dir_descs": cfg.get("dir_descs", {}),
         "hud_metric": cfg.get("hud_metric", None),
-        "imports_to": cfg.get("imports_to", "files"),  # an import from another folder is drawn to: "files" | "folders"
+        "imports_to": cfg.get("imports_to", "folders"),  # an import from another folder is drawn to: "files" | "folders"
         "del_dot_thresh": cfg.get("del_dot_thresh", -300),
     }
     return {"repo": ui["repo"], "ui": ui, "paths": paths, "info": info_pool, "snapshots": snapshots}
@@ -589,7 +590,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button data-v="tree">Tree</button>
       <button data-v="imports">Imports</button>
     </div>
-    <div class="ctrl-group" id="door-grp" title="Draw an import from another folder to that folder, or to the file itself. Click a node for its exact files.">
+    <div class="ctrl-group" id="door-grp" title="Draw an import from another folder to that folder, or to the file itself. Arrows point at what is imported. Click a node for its exact files.">
       <button data-v="folders">To folders</button>
       <button data-v="files">To files</button>
     </div>
@@ -683,6 +684,7 @@ const COMPILED_RULES = (UI.subsystem_rules || []).map(r => ({
   prefix: r.prefix || "",
   prefixes: r.prefixes || null,
   suffix: r.suffix || "",
+  dir: r.dir || "",
   exact: r.exact || "",
   names: r.names ? new Set(r.names) : null,
   name_prefixes: r.name_prefixes || null,
@@ -696,6 +698,7 @@ function subsystem(path) {
     if (r.exact && path !== r.exact) continue;
     if (r.prefix && !(path.startsWith(r.prefix) || path === r.prefix.replace(/\/$/, ""))) continue;
     if (r.prefixes && !r.prefixes.some(p => path.startsWith(p) || path === p.replace(/\/$/, ""))) continue;
+    if (r.dir && path !== r.dir && path.slice(0, path.lastIndexOf("/")) !== r.dir) continue;  // directly in this folder
     if (r.suffix && !path.endsWith(r.suffix)) continue;
     if (r.names || r.name_prefixes || r.name_contains) {
       let ok = false;
@@ -746,6 +749,7 @@ const state = {
   rafId: 0,
   nodes: [],
   onlyChild: new Set(),
+  subFolders: [],
   treeLinks: [],
   impLinks: [],   // the import lines drawn (to files, or to the folders they enter)
   fileLinks: [],  // every import, file to file
@@ -977,6 +981,7 @@ function buildGraph(idx, animateDelta = true) {
   }
   state.onlyChild = new Set(Array.from(kids).filter(([, c]) => c.length === 1 && c[0].isDir).map(([p]) => p));
   setImportLinks();
+  setSubFolders();
 
   if (state.selectedId && state.selectedId.startsWith("dir:") && !nodeMap.has(state.selectedId)) {
     state.selectedId = "";
@@ -988,6 +993,56 @@ function buildGraph(idx, animateDelta = true) {
   drawSpark();
   if (state.selectedId) renderNodeCard(state.selectedId);
   if (state.ghosts.length || state.pulses.length) kickFxLoop();
+}
+
+// The folders inside an area, each with its nodes: for a file, the outermost folder that holds files of its area only and
+// at most 80% of them (engine/backward/ in engine/).
+function setSubFolders() {
+  const area = new Map(), dirs = new Map();
+  const up = p => { const out = []; for (let i = p.indexOf("/"); i > 0; i = p.indexOf("/", i + 1)) out.push(p.slice(0, i)); return out; };
+  for (const n of state.nodes) {
+    if (n.isDir) continue;
+    area.set(n.sub, (area.get(n.sub) || 0) + 1);
+    for (const p of up(n.path)) {
+      const d = dirs.get(p) || { subs: new Set(), files: 0 };
+      d.subs.add(n.sub); d.files++;
+      dirs.set(p, d);
+    }
+  }
+  const by = new Map();
+  for (const n of state.nodes) {
+    const home = up(n.path + (n.isDir ? "/" : "")).find(p => dirs.get(p) && dirs.get(p).subs.size === 1 && dirs.get(p).files <= 0.8 * area.get([...dirs.get(p).subs][0]));
+    n.folder = home || "";
+    if (!home) continue;
+    if (!by.has(home)) by.set(home, { path: home, name: home.split("/").pop() + "/", sub: [...dirs.get(home).subs][0], nodes: [] });
+    by.get(home).nodes.push(n);
+  }
+  state.subFolders = Array.from(by.values());
+}
+
+// Keeps each such folder's nodes together, and pushes apart the folders of an area and the areas themselves, so that
+// their outlines do not overlap.
+function pushApart(groups, alpha, grow, pull) {
+  for (const g of groups) {
+    g.x = d3.mean(g.nodes, n => n.x); g.y = d3.mean(g.nodes, n => n.y);
+    g.r = Math.sqrt(d3.sum(g.nodes, n => (n.r + 4) ** 2)) * grow + 6;
+    g.vx = g.vy = 0;
+  }
+  for (let i = 0; i < groups.length; i++) for (let j = i + 1; j < groups.length; j++) {
+    const a = groups[i], b = groups[j], dx = b.x - a.x || 0.01, dy = b.y - a.y, d = Math.hypot(dx, dy), gap = a.r + b.r - d;
+    if (gap <= 0) continue;
+    const k = 0.8 * alpha * gap / d;
+    a.vx -= k * dx; a.vy -= k * dy; b.vx += k * dx; b.vy += k * dy;
+  }
+  for (const g of groups) for (const n of g.nodes) {
+    n.vx += g.vx + (g.x - n.x) * pull * alpha;
+    n.vy += g.vy + (g.y - n.y) * pull * alpha;
+  }
+}
+
+function folderForce(alpha) {
+  pushApart(state.subFolders, alpha, 1.15, 0.22);
+  pushApart(Array.from(d3.group(state.nodes.filter(n => !n.isDir || n.folder), n => n.sub), ([, nodes]) => ({ nodes })), alpha, 1.5, 0.05);
 }
 
 // Where an import from file src to file dst is drawn: dst itself in src's own folder or one around it, else the first
@@ -1032,6 +1087,7 @@ function applyForces(coldStart = false) {
   sim.force("collide", d3.forceCollide().radius(d => d.r + 3.2).iterations(2));
   sim.force("cx", d3.forceX(d => d.depth === 0 ? 0 : clusterAnchor(d.sub).x).strength(d => d.isDir ? 0.09 : 0.055));
   sim.force("cy", d3.forceY(d => d.depth === 0 ? 0 : clusterAnchor(d.sub).y).strength(d => d.isDir ? 0.09 : 0.055));
+  sim.force("folders", folderForce);
 
   if (coldStart) {
     sim.alpha(1);
@@ -1140,6 +1196,24 @@ function drawGraph() {
       ctx.stroke();
       ctx.restore();
     }
+    for (const g of state.subFolders) {
+      const pts = [];
+      for (const n of g.nodes) for (let a = 0; a < 12; a++) pts.push([n.x + (n.r + 5) * Math.cos(a * Math.PI / 6), n.y + (n.r + 5) * Math.sin(a * Math.PI / 6)]);
+      g.hull = d3.polygonHull(pts);
+      const dim = (state.highlightSub && state.highlightSub !== g.sub) || (selNode && !g.nodes.includes(selNode));
+      ctx.save();
+      ctx.beginPath();
+      g.hull.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+      ctx.closePath();
+      ctx.lineJoin = "round";
+      ctx.fillStyle = ctx.strokeStyle = (SUB_META[g.sub] || SUB_META[DEFAULT_SUB]).color;
+      ctx.globalAlpha = dim ? 0.02 : 0.07;
+      ctx.fill();
+      ctx.lineWidth = 0.9 / tr.k;
+      ctx.globalAlpha = dim ? 0.08 : 0.3;
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   if (state.edgeMode !== "imports") {
@@ -1185,6 +1259,19 @@ function drawGraph() {
         ctx.lineWidth = (l.cross ? 1.05 : 0.7) * (1 + 0.45 * Math.log2(l.n)) / Math.sqrt(Math.max(0.4, tr.k));
       }
       ctx.stroke();
+      if (!hi) continue;
+      // arrowhead at the imported end
+      const len = Math.hypot(t.x - mx, t.y - my) || 1, ux = (t.x - mx) / len, uy = (t.y - my) / len;
+      const sz = (isSelOut || isSelIn ? 7 : 5) / Math.sqrt(Math.max(0.5, tr.k));
+      const ax = t.x - ux * (t.r + 1), ay = t.y - uy * (t.r + 1);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax - ux * sz - uy * sz * 0.42, ay - uy * sz + ux * sz * 0.42);
+      ctx.lineTo(ax - ux * sz + uy * sz * 0.42, ay - uy * sz - ux * sz * 0.42);
+      ctx.closePath();
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.globalAlpha = Math.min(1, ctx.globalAlpha * 2.2);
+      ctx.fill();
     }
     ctx.restore();
   }
@@ -1272,50 +1359,94 @@ function drawGraph() {
     ctx.save();
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    const invK = 1 / tr.k;
+    const invK = 1 / tr.k, mono = "ui-monospace, SFMono-Regular, Menlo, monospace";
+    // Labels never cover one another: areas are placed first, then folders, then files from the largest down.
+    const taken = [];
+    const free = (x, y, w, h) => !taken.some(b => Math.abs(b.x - x) * 2 < b.w + w && Math.abs(b.y - y) * 2 < b.h + h);
+    const take = (x, y, w, h) => taken.push({ x, y, w, h });
+    const outlines = state.showHulls && state.color === "sub";
+    for (const n of state.nodes) if (n.isDir && (n.depth === 0 || n.inSet.size >= 10)) take(n.x, n.y, 2 * n.r, 2 * n.r);
+
+    const areas = [];
+    for (const [sub, g] of subGroups) {
+      const meta = SUB_META[sub] || SUB_META[DEFAULT_SUB];
+      const fs = 13 * invK, x = g.sumX / g.files, h = 28 * invK;
+      const subTxt = `${fmtNum(g.loc)} LOC · ${g.files}f`;
+      ctx.font = `700 ${fs}px ${mono}`;
+      const w = Math.max(ctx.measureText(meta.label).width, ctx.measureText(subTxt).width * 0.85) + 14 * invK;
+      let y = g.minY - (outlines ? 30 : 14) * invK;
+      for (let i = 0; i < 6 && !free(x, y, w, h); i++) y -= 8 * invK;
+      take(x, y, w, h);
+      areas.push({ sub, meta, subTxt, fs, x, y, w, h });
+    }
+
+    if (outlines) for (const g of state.subFolders) {
+      const dim = (state.highlightSub && state.highlightSub !== g.sub) || Boolean(q) || (selNode && !g.nodes.includes(selNode));
+      if (dim) continue;
+      const fs = 11 * invK, h = 12 * invK;
+      ctx.font = `italic 800 ${fs}px ${mono}`;
+      const w = ctx.measureText(g.name).width;
+      const top = d3.least(g.hull, p => p[1]), bot = d3.greatest(g.hull, p => p[1]);
+      const lef = d3.least(g.hull, p => p[0]), rig = d3.greatest(g.hull, p => p[0]);
+      const a = subGroups.get(g.sub), mid = [a.sumX / a.files, a.sumY / a.files];  // the side away from the area's middle first
+      const at = [[top[0], top[1] - 6 * invK], [bot[0], bot[1] + 7 * invK], [rig[0] + w / 2 + 3 * invK, rig[1]], [lef[0] - w / 2 - 3 * invK, lef[1]]]
+        .sort((p, q) => Math.hypot(q[0] - mid[0], q[1] - mid[1]) - Math.hypot(p[0] - mid[0], p[1] - mid[1]))
+        .find(([x, y]) => free(x, y, w, h));
+      if (!at) continue;
+      take(at[0], at[1], w, h);
+      ctx.lineWidth = 3 * invK;
+      ctx.strokeStyle = "rgba(5,7,12,0.85)";
+      const col = d3.hsl((SUB_META[g.sub] || SUB_META[DEFAULT_SUB]).color);
+      if (col.s > 0.4) { col.s = 1; col.l = Math.max(col.l, 0.56); }
+      ctx.fillStyle = col.formatHex();
+      ctx.strokeText(g.name, at[0], at[1]);
+      ctx.fillText(g.name, at[0], at[1]);
+    }
+
+    const named = [];
     for (const n of state.nodes) {
       const hi = isNodeHighlighted(n, selNode, q);
       if (!hi && hasFilter) continue;
       const screenR = n.r * tr.k;
-      const forceShow = n === state.hovered || n === selNode || (q && hi) || (n.isDir && (n.depth === 0 || n.inSet.size >= 10));
+      const must = n === state.hovered || n === selNode || (q && hi);
+      const forceShow = must || (n.isDir && (n.depth === 0 || n.inSet.size >= 10));
       if (!forceShow && !n.isDir && screenR < 11) continue;
       if (!forceShow && n.isDir && tr.k < 1.15) continue;
+      if (n.isDir && n.path === n.folder && !must && outlines) continue;  // named on its outline
+      named.push({ n, must, screenR });
+    }
+    named.sort((a, b) => b.must - a.must || b.n.isDir - a.n.isDir || b.n.r - a.n.r);
+    for (const { n, must, screenR } of named) {
       const fs = (n.isDir ? Math.max(9.5, Math.min(12, 11 - n.depth * 0.4)) : Math.max(8.5, Math.min(12, screenR * 0.62))) * invK;
-      ctx.font = `${n.isDir ? "700" : "600"} ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-      const yOff = n.isDir ? -(n.r + 7 * invK) : (screenR >= 22 ? 0 : -(n.r + 6 * invK));
+      ctx.font = `${n.isDir ? "700" : "600"} ${fs}px ${mono}`;
+      const y = n.y + (n.isDir ? -(n.r + 7 * invK) : (screenR >= 22 ? 0 : -(n.r + 6 * invK)));
       const txt = n.isDir ? (n.depth === 0 ? n.name : n.name + "/") : n.name;
+      const w = ctx.measureText(txt).width;
+      if (!must && !free(n.x, y, w, fs)) continue;
+      take(n.x, y, w, fs);
       ctx.lineWidth = 3.2 * invK;
       ctx.strokeStyle = "rgba(5,7,12,0.88)";
-      ctx.strokeText(txt, n.x, n.y + yOff);
+      ctx.strokeText(txt, n.x, y);
       ctx.fillStyle = n.isDir ? "#94a3b8" : "#f8fafc";
-      ctx.fillText(txt, n.x, n.y + yOff);
+      ctx.fillText(txt, n.x, y);
     }
 
-    for (const [sub, g] of subGroups) {
-      const dim = (state.highlightSub && state.highlightSub !== sub) || Boolean(q) || Boolean(selNode);
-      const meta = SUB_META[sub] || SUB_META[DEFAULT_SUB];
-      const cx = g.sumX / g.files;
-      const ly = g.minY - 14 * invK;
-      const fs = 13 * invK;
-      const title = `${meta.label}`;
-      const subTxt = `${fmtNum(g.loc)} LOC · ${g.files}f`;
+    for (const a of areas) {
+      const dim = (state.highlightSub && state.highlightSub !== a.sub) || Boolean(q) || Boolean(selNode);
       ctx.globalAlpha = dim ? 0.25 : 0.95;
-      ctx.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-      const tw = Math.max(ctx.measureText(title).width, ctx.measureText(subTxt).width * 0.85) + 14 * invK;
-      const bh = 28 * invK;
-      const bx = cx - tw / 2, by = ly - bh / 2;
       ctx.fillStyle = "rgba(8,12,22,0.82)";
-      ctx.strokeStyle = meta.color;
+      ctx.strokeStyle = a.meta.color;
       ctx.lineWidth = 1.2 * invK;
       ctx.beginPath();
-      ctx.roundRect(bx, by, tw, bh, 5 * invK);
+      ctx.roundRect(a.x - a.w / 2, a.y - a.h / 2, a.w, a.h, 5 * invK);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = meta.color;
-      ctx.fillText(title, cx, ly - 5 * invK);
-      ctx.font = `500 ${fs * 0.78}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.fillStyle = a.meta.color;
+      ctx.font = `700 ${a.fs}px ${mono}`;
+      ctx.fillText(a.meta.label, a.x, a.y - 5 * invK);
+      ctx.font = `500 ${a.fs * 0.78}px ${mono}`;
       ctx.fillStyle = "#cbd5e1";
-      ctx.fillText(subTxt, cx, ly + 7 * invK);
+      ctx.fillText(a.subTxt, a.x, a.y + 7 * invK);
     }
     ctx.restore();
   }
